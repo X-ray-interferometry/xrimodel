@@ -56,7 +56,6 @@ from typing import ClassVar
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.scipy.ndimage import map_coordinates
 
 from ..format.grid import RegularGrid
 from ..format.layers import SpecMapLayer
@@ -297,15 +296,17 @@ class System3D:
             return jnp.stack([cum(nabs), cum(ne)]), wrap(blk)
 
         grids = [column_grid(jnp.asarray(pp)) for g in groups for pp in g["pos"]]
-        col_grids = jnp.stack([c for c, _ in grids]) if grids else None
-        blk_grids = jnp.stack([b for _, b in grids]) if grids else None
+        # one grid per illuminator point, channels last: (absorbing column, electron
+        # column, blocked), so a lookup interpolates all three with one set of weights
+        ill_grids = jnp.stack([jnp.concatenate([c, b[None]]).transpose(1, 2, 3, 0)
+                               for c, b in grids]) if grids else None
         g_slices, k0 = [], 0
         for g in groups:
             g_slices.append(slice(k0, k0 + len(g["nph"])))
             k0 += len(g["nph"])
         dlog = np.log(r_g[1] / r_g[0])
 
-        def from_illum(p, pos, colg, blkg):
+        def from_illum(p, pos, illg):
             """(absorbing column, electron column, lit fraction) between the illuminator
             at pos and points p."""
             w = p - pos
@@ -314,12 +315,27 @@ class System3D:
             ph = jnp.mod(jnp.arctan2(w[..., 1], w[..., 0]), 2 * np.pi)
             c = [th / np.pi * n_th - 0.5, ph / (2 * np.pi) * n_ph + 0.5,
                  jnp.log(jnp.maximum(r, r_min) / r_min) / dlog]
-            col = map_coordinates(colg[0], c, order=1, mode="nearest")
-            cole = map_coordinates(colg[1], c, order=1, mode="nearest")
+            # trilinear interpolation, edges clamped (as map_coordinates, order=1,
+            # mode="nearest"), of all three channels at once
+            idx, frac = [], []
+            for ci, size in zip(c, illg.shape[:3]):
+                lo = jnp.floor(ci)
+                i0 = lo.astype(jnp.int32)
+                idx.append((jnp.clip(i0, 0, size - 1), jnp.clip(i0 + 1, 0, size - 1)))
+                frac.append((ci - lo)[..., None])
+            (t0, t1), (p0_, p1_), (r0, r1) = idx
+            ft, fp, fr = frac
+
+            def plane(ir):
+                return ((1 - ft) * ((1 - fp) * illg[t0, p0_, ir] + fp * illg[t0, p1_, ir])
+                        + ft * ((1 - fp) * illg[t1, p0_, ir] + fp * illg[t1, p1_, ir]))
+
+            inner = plane(r0)
+            cols = (1 - fr) * inner[..., :2] + fr * plane(r1)[..., :2]
+            col, cole = cols[..., 0], cols[..., 1]
             # shadow from the node at or inside the point's radius (towards the
             # illuminator), so gas just in front of a lit surface is not darkened
-            c_in = [c[0], c[1], jnp.floor(c[2])]
-            lit = jnp.clip(1.0 - map_coordinates(blkg, c_in, order=1, mode="nearest"), 0.0, 1.0)
+            lit = jnp.clip(1.0 - inner[..., 2], 0.0, 1.0)
             col, cole = jnp.maximum(col, 0.0), jnp.maximum(cole, 0.0)
             if not self.absorb_illumination:
                 col, cole = jnp.zeros_like(col), jnp.zeros_like(cole)
@@ -349,7 +365,7 @@ class System3D:
             return 1.0 / (jnp.sqrt(1.0 - jnp.sum(bl * bl)) * (1.0 - jnp.sum(bl * k, -1)))
 
         @jax.jit
-        def trace(xs, ys, col_grids, blk_grids):
+        def trace(xs, ys, ill_grids):
             sx, sy = (xs - self.x) * cm_per_uas, (ys - self.y) * cm_per_uas
             p0 = ((sx * u_a[0] + sy * u_a[1])[:, None] * e_a
                   + (sx * u_b[0] + sy * u_b[1])[:, None] * e_b)
@@ -424,10 +440,10 @@ class System3D:
                         boost = scat[iv][ig][1]
 
                         def step(acc, xk, nh=nh, beta=beta, bn=bn, boost=boost, d_out=d_out):
-                            pos, bl, nphk, colg, blkg = xk
+                            pos, bl, nphk, illg = xk
                             w = p - pos
                             dk = jnp.linalg.norm(w, axis=-1)
-                            col_in, ne_in, lit = from_illum(p, pos, colg, blkg)
+                            col_in, ne_in, lit = from_illum(p, pos, illg)
                             fl = nphk / (4 * np.pi * jnp.maximum(dk, 1.0) ** 2) * lit
                             k_in = w / jnp.maximum(dk, 1.0)[..., None]
                             d_in = dl(bl, k_in)
@@ -441,7 +457,7 @@ class System3D:
                                                           col, ne_f + ne_in)), None
 
                         xk = (jnp.asarray(g["pos"]), jnp.asarray(g["vel"]) / C_CM_S,
-                              jnp.asarray(g["nph"]), col_grids[sl], blk_grids[sl])
+                              jnp.asarray(g["nph"]), ill_grids[sl])
                         acc, _ = jax.lax.scan(step, jnp.zeros((R, nb, 6)), xk)
                         out[f"scat:{iv}:{ig}"] = acc
                 em = v.emission
@@ -479,7 +495,7 @@ class System3D:
                     sl = g_slices[ig]
 
                     def sstep(acc, xk):
-                        pos, bl, nphk, colg, blkg = xk
+                        pos, bl, nphk, illg = xk
                         to_c = pos - ph
                         dist = jnp.linalg.norm(to_c, axis=-1)
                         mu_i = jnp.sum(nrm * to_c, -1) / dist
@@ -488,7 +504,7 @@ class System3D:
                         bk = 1 - jnp.sum(b_s * k_in, -1)
                         gr = d_in * bk / bn_s
                         lit = ~segment_blocked(inside_fns, p_off, jnp.broadcast_to(pos, ph.shape))
-                        col_in, ne_in, _ = from_illum(ph, pos, colg, blkg)
+                        col_in, ne_in, _ = from_illum(ph, pos, illg)
                         ok = vis & lit & (mu_i > 0)
                         i_r = jnp.where(ok, alb * REFLECTION_C * nphk / (4 * np.pi * dist**2)
                                         * mu_i / (mu_i + mu_c), 0.0)
@@ -499,7 +515,7 @@ class System3D:
                                                 w * mu_c, w * (ne_s + ne_in)], -1), None
 
                     xk = (jnp.asarray(g["pos"]), jnp.asarray(g["vel"]) / C_CM_S,
-                          jnp.asarray(g["nph"]), col_grids[sl], blk_grids[sl])
+                          jnp.asarray(g["nph"]), ill_grids[sl])
                     acc, _ = jax.lax.scan(sstep, jnp.zeros((R, 7)), xk)
                     out[f"refl:{ig}"] = acc
                 for ib, b in enumerate(bodies):
@@ -527,7 +543,7 @@ class System3D:
             pad = self.chunk - m
             xs = np.pad(rx[i0:i0 + m], (0, pad), mode="edge")
             ys = np.pad(ry[i0:i0 + m], (0, pad), mode="edge")
-            o = trace(jnp.asarray(xs), jnp.asarray(ys), col_grids, blk_grids)
+            o = trace(jnp.asarray(xs), jnp.asarray(ys), ill_grids)
             chunks.append({k: np.asarray(v)[:m] for k, v in o.items()})
         res = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]} if chunks else {}
 
