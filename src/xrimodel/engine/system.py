@@ -50,7 +50,7 @@ and scattering layers get the group's name: ``<system>_<body>_<group>``.
 from __future__ import annotations
 
 import warnings
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import ClassVar
 
 import jax
@@ -66,6 +66,7 @@ from .raytrace import (
     REFLECTION_C,
     doppler,
     first_hit,
+    reusable_jit,
     segment_blocked,
     slab_samples,
     sphere_samples,
@@ -112,6 +113,25 @@ def scatter_template(incident: Spectrum, scatter: float, lines):
 
 
 # --------------------------------------------------------------------------- component
+
+
+# parameters used as exponents stay literals: XLA turns x**2 into x*x, but a power with an
+# exponent only known at run time costs an exp and a log (the tracer runs ~15% slower)
+_LITERAL_PARAMS = frozenset({"index", "beta", "flare"})
+
+
+def _with_array_params(prim):
+    """A copy of a primitive whose float parameters are 0-d arrays: the closures its
+    ``build`` makes then hold them as array constants, which :func:`reusable_jit` passes
+    as arguments, instead of writing them into the program as literals (scenes differing
+    in such a parameter then share a compiled tracer)."""
+    kw = {}
+    for f in fields(prim):
+        v = getattr(prim, f.name)
+        if f.init and f.name not in _LITERAL_PARAMS and not isinstance(v, bool) and (
+                isinstance(v, float) or (isinstance(v, int) and f.type == "float")):
+            kw[f.name] = jnp.asarray(float(v))
+    return replace(prim, **kw) if kw else prim
 
 
 @dataclass(kw_only=True)
@@ -193,20 +213,34 @@ class System3D:
     # ------------------------------------------------------------------ rendering
 
     def render(self, scene):
-        L = unit_cm(self.length_unit, self.mass_msun)
+        try:
+            return self._render(scene, array_params=True)
+        except (jax.errors.ConcretizationTypeError, TypeError):
+            # a primitive branches in Python on one of its parameters inside the traced
+            # code: render with them as plain numbers (compiled for this scene alone)
+            return self._render(scene, array_params=False)
+
+    def _render(self, scene, array_params):
         names = [p.name for p in list(self.lamps) + list(self.bodies) + list(self.volumes)]
         if len(set(names)) != len(names):
             raise ValueError(f"{self.name}: lamp, body and volume names must be unique: {names}")
-        lamps = [p.build(L, self.mass_msun) for p in self.lamps]
-        bodies = [p.build(L, self.mass_msun) for p in self.bodies]
-        vols = [p.build(L, self.mass_msun) for p in self.volumes]
+        # parameters as 0-d arrays rather than Python floats, so that the compiled tracer
+        # takes them as arguments and is reused across scenes that differ only in them
+        mass, L = float(self.mass_msun), unit_cm(self.length_unit, float(self.mass_msun))
+        prep = _with_array_params if array_params else (lambda p: p)
+        if array_params:
+            mass, L = jnp.asarray(mass), jnp.asarray(L)
+        lamps = [prep(p).build(L, mass) for p in self.lamps]
+        bodies = [prep(p).build(L, mass) for p in self.bodies]
+        vols = [prep(p).build(L, mass) for p in self.volumes]
         f = self.frame()
         n, e_a, e_b = (jnp.asarray(f[k]) for k in ("n", "e_a", "e_b"))
-        u_a, u_b = self.sky_axes()
+        u_a, u_b = (jnp.asarray(u) for u in self.sky_axes())
         d_cm = scene.distance_pc * PC_CM
-        cm_per_uas = d_cm / UAS_PER_RAD
+        cm_per_uas = jnp.asarray(d_cm / UAS_PER_RAD)
+        x0, y0 = jnp.asarray(float(self.x)), jnp.asarray(float(self.y))
         edges = scene.energy_edges
-        S = self._extent_cm(L, lamps, bodies, vols)
+        S = jnp.asarray(float(self._extent_cm(L, lamps, bodies, vols)))
 
         inside_fns = tuple(b.inside for b in bodies)
 
@@ -225,7 +259,8 @@ class System3D:
             sp = build_spectrum(lp.spectrum, edges)
             nph = 4 * np.pi * d_cm**2 * sp.photon_flux()
             groups.append(dict(name=lp.name, spec=lp.spectrum, spectrum=sp, driver=lp.driver,
-                               pos=lp.pos[None, :], vel=lp.vel[None, :], nph=np.array([nph]),
+                               pos=np.asarray(lp.pos)[None, :], vel=np.asarray(lp.vel)[None, :],
+                               nph=np.array([float(nph)]),
                                lx=np.array([4 * np.pi * d_cm**2 * sp.energy_flux()])))
         for v in vols:
             em = v.emission
@@ -245,7 +280,7 @@ class System3D:
             else jnp.zeros(0)
 
         # ---- gas: per-volume densities (none inside bodies), absorbing density
-        xi_crit = [10.0**v.log_xi_crit for v in vols]
+        xi_crit = [jnp.asarray(10.0 ** float(v.log_xi_crit)) for v in vols]
 
         def gas(p):
             excl = any_inside(p)
@@ -277,7 +312,6 @@ class System3D:
                                     -1).reshape(-1, 3))
         r_j = jnp.asarray(r_g)
 
-        @jax.jit
         def column_grid(pos):
             pts = pos + dirs[:, None, :] * r_j[None, :, None]
             _, nabs, ne, excl = gas(pts)
@@ -295,6 +329,8 @@ class System3D:
             blk = jax.lax.cummax(excl.astype(float), axis=1).reshape(n_th, n_ph, n_r)
             return jnp.stack([cum(nabs), cum(ne)]), wrap(blk)
 
+        if groups:
+            column_grid = reusable_jit(column_grid, jnp.zeros(3))
         grids = [column_grid(jnp.asarray(pp)) for g in groups for pp in g["pos"]]
         # one grid per illuminator point, channels last: (absorbing column, electron
         # column, blocked), so a lookup interpolates all three with one set of weights
@@ -349,6 +385,7 @@ class System3D:
         scat = [[scatter_template(g["spectrum"], v.scatter, v.lines) for g in groups]
                 for v in vols]
         albedo = jnp.asarray([b.albedo if b.reflection else 0.0 for b in bodies] or [0.0])
+        scattering = [float(v.scatter) > 0 or bool(v.lines) for v in vols]
         nh_bins = jnp.asarray(self.nh_bins, dtype=float)
         nb = nh_bins.size
 
@@ -364,9 +401,8 @@ class System3D:
             """Doppler factor of an illuminator moving at bl (units of c) towards k."""
             return 1.0 / (jnp.sqrt(1.0 - jnp.sum(bl * bl)) * (1.0 - jnp.sum(bl * k, -1)))
 
-        @jax.jit
         def trace(xs, ys, ill_grids):
-            sx, sy = (xs - self.x) * cm_per_uas, (ys - self.y) * cm_per_uas
+            sx, sy = (xs - x0) * cm_per_uas, (ys - y0) * cm_per_uas
             p0 = ((sx * u_a[0] + sy * u_a[1])[:, None] * e_a
                   + (sx * u_b[0] + sy * u_b[1])[:, None] * e_b)
             R = xs.size
@@ -422,7 +458,7 @@ class System3D:
             front = s_all > s_front[:, None]
             col_f = jnp.cumsum(nabs * ds, axis=1) - nabs * ds
             ne_f = jnp.cumsum(ne * ds, axis=1) - ne * ds
-            scat_nh = [nh for v, nh in zip(vols, nhs) if v.scatter > 0 or v.lines]
+            scat_nh = [nh for nh, on in zip(nhs, scattering) if on]
             out["tau_es"] = jnp.sum(jnp.where(front, NE_PER_H * SIGMA_T * sum(scat_nh) * ds, 0.0),
                                     axis=1) if scat_nh else jnp.zeros(R)
             tau_o = -jnp.sum(p * n, -1) / C_CM_S
@@ -430,7 +466,7 @@ class System3D:
             # -- volumes: scattering of each illuminator group
             for iv, v in enumerate(vols):
                 nh = nhs[iv]
-                if v.scatter > 0 or v.lines:
+                if scattering[iv]:
                     vel = v.velocity(p)
                     beta = vel / C_CM_S
                     bn = 1 - jnp.sum(beta * n, -1)
@@ -538,12 +574,14 @@ class System3D:
         area = np.repeat((size / ss / UAS_PER_RAD) ** 2, ss * ss)  # sr per sub-ray
         nray = rx.size
         chunks = []
+        if nray:  # compiled on first use, or reused from an earlier scene
+            traced = reusable_jit(trace, jnp.zeros(self.chunk), jnp.zeros(self.chunk), ill_grids)
         for i0 in range(0, nray, self.chunk):
             m = min(self.chunk, nray - i0)
             pad = self.chunk - m
             xs = np.pad(rx[i0:i0 + m], (0, pad), mode="edge")
             ys = np.pad(ry[i0:i0 + m], (0, pad), mode="edge")
-            o = trace(jnp.asarray(xs), jnp.asarray(ys), ill_grids)
+            o = traced(jnp.asarray(xs), jnp.asarray(ys), ill_grids)
             chunks.append({k: np.asarray(v)[:m] for k, v in o.items()})
         res = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]} if chunks else {}
 
@@ -551,7 +589,7 @@ class System3D:
         if tau_max > 0.3:
             warnings.warn(f"{self.name}: electron-scattering optical depth along some rays is "
                           f"{tau_max:.2g}; the single-scattering, optically thin treatment "
-                          "is inaccurate above ~0.3", stacklevel=2)
+                          "is inaccurate above ~0.3", stacklevel=3)
         npix = scene.grid.n
         ssq = ss * ss
 
@@ -632,16 +670,18 @@ class System3D:
             info[lp.name] = dict(column=col, electron_column=col_e, blocked=blocked, g=g_l)
             if not lp.visible or blocked:
                 continue
-            sky = (lp.pos @ f["e_a"]) * u_a + (lp.pos @ f["e_b"]) * u_b
-            grid = RegularGrid(nx=1, ny=1, scale=1e-3, x0=self.x + sky[0] / cm_per_uas,
-                               y0=self.y + sky[1] / cm_per_uas)
+            pos = np.asarray(lp.pos)
+            sky = np.asarray((pos @ f["e_a"]) * u_a + (pos @ f["e_b"]) * u_b) / float(cm_per_uas)
+            grid = RegularGrid(nx=1, ny=1, scale=1e-3, x0=self.x + float(sky[0]),
+                               y0=self.y + float(sky[1]))
             sp = build_spectrum(lp.spectrum, edges)
             layers.append(SpecMapLayer(
                 f"{self.name}_{lp.name}", grid, [sp],
                 {"NORM": np.array([sp.photon_flux() * g_l**3]), "G": np.array([g_l]),
                  "NH": np.array([self.nh_ism + col]), "NE": np.array([col_e]),
                  "DELAY": np.array([-float(lp.pos @ n_np) / C_CM_S])}, driver=lp.driver))
-        self._last = dict(lamps=info, cm_per_uas=cm_per_uas, extent_cm=S, tau_es_max=tau_max,
+        self._last = dict(lamps=info, cm_per_uas=float(cm_per_uas), extent_cm=float(S),
+                          tau_es_max=tau_max,
                           groups=[dict(name=g["name"], nph=g["nph"], pos=g["pos"]) for g in groups])
         return layers
 

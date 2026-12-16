@@ -22,9 +22,11 @@ flux-weighted moments of these over sub-pixel rays.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import jax
+import jax.extend.core as jcore
 import jax.numpy as jnp
 import numpy as np
 
@@ -36,8 +38,10 @@ jax.config.update("jax_enable_x64", True)
 def enable_compilation_cache(path=None, min_compile_time=0.0):
     """Keep JAX's compiled programs on disk, so a new process skips compilation.
 
-    ``render`` compiles its ray tracer (~1-2 s) for every scene; with this cache a later
-    process rendering the same scene reads the compiled program back. ``path`` defaults to
+    Within a process, ``render`` compiles its ray tracer (~1-2 s) once per scene structure
+    and reuses it when only parameter values change (see :func:`reusable_jit`); this
+    stores those programs on disk, so a later process rendering a scene of the same
+    structure reads them back. ``path`` defaults to
     ``$XDG_CACHE_HOME/xrimodel/jax`` (``~/.cache/xrimodel/jax``). This sets JAX's
     process-wide options, so it also caches the caller's own JAX programs; compilations
     shorter than ``min_compile_time`` seconds are not stored (by default all are: the many
@@ -54,6 +58,89 @@ def enable_compilation_cache(path=None, min_compile_time=0.0):
     jax.config.update("jax_compilation_cache_dir", str(path))
     jax.config.update("jax_persistent_cache_min_compile_time_secs", float(min_compile_time))
     return path
+
+
+_REUSABLE = OrderedDict()  # program text -> compiled runner, least recently used first
+_REUSABLE_SIZE = 16
+reuse_stats = {"hits": 0, "misses": 0}
+
+
+def _nested_consts(jaxpr, out):
+    """Constants bound inside nested jaxprs (e.g. of an inner jax.jit), which the
+    program's text shows without their values."""
+    for eqn in jaxpr.eqns:
+        stack = list(eqn.params.values())
+        while stack:
+            v = stack.pop()
+            if isinstance(v, jcore.ClosedJaxpr):
+                out.extend(v.consts)
+                _nested_consts(v.jaxpr, out)
+            elif isinstance(v, jcore.Jaxpr):
+                _nested_consts(v, out)
+            elif isinstance(v, (tuple, list)):
+                stack.extend(v)
+    return out
+
+
+def _builtin(c):
+    """Whether a closed-over array stays built into the program: a small one of zeros and
+    ones (a centre at the origin, a zero velocity, an identity basis). XLA then drops the
+    arithmetic it makes trivial, which as arguments cost the tracer ~10%; their values
+    become part of the cache key."""
+    if np.size(c) > 64:
+        return False
+    a = np.asarray(c)
+    return bool(np.all((a == 0) | (np.abs(a) == 1)))
+
+
+def _fingerprint(c):
+    a = np.asarray(c)
+    return a.shape, str(a.dtype), a.tobytes()
+
+
+def reusable_jit(fn, *example_args):
+    """``fn`` compiled for arguments shaped like ``example_args``, reusing an earlier
+    compilation when ``fn`` traces to the same program.
+
+    ``jax.jit`` compiles a closure afresh whenever it is a new function object, with the
+    arrays it closes over built in as constants; renders build new closures every time.
+    Here ``fn`` is traced (cheap), the arrays it closes over are split off as arguments
+    (except small ones of zeros and ones, see :func:`_builtin`), and the program is
+    compiled once per distinct text: scenes that differ only in array values (positions,
+    densities, luminosities, ...) share it. Scalars written into the program as literals
+    are part of its text, so a change in one compiles anew (as does any change of shapes
+    or structure); the result is the same either way.
+    """
+    closed, out_shape = jax.make_jaxpr(fn, return_shape=True)(*example_args)
+    builtin = [_builtin(c) for c in closed.consts]
+    key = (str(closed.jaxpr),
+           tuple(_fingerprint(c) if b else None for c, b in zip(closed.consts, builtin)),
+           tuple(_fingerprint(c) for c in _nested_consts(closed.jaxpr, [])))
+    run = _REUSABLE.get(key)
+    if run is None:
+        reuse_stats["misses"] += 1
+        jaxpr = closed.jaxpr
+        fixed = {i: jnp.asarray(c) for i, (c, b) in enumerate(zip(closed.consts, builtin)) if b}
+
+        def program(passed, args):
+            it = iter(passed)
+            consts = [fixed[i] if i in fixed else next(it) for i in range(len(builtin))]
+            return jax.core.eval_jaxpr(jaxpr, consts, *args)
+
+        run = jax.jit(program)
+        _REUSABLE[key] = run
+        while len(_REUSABLE) > _REUSABLE_SIZE:
+            _REUSABLE.popitem(last=False)
+    else:
+        reuse_stats["hits"] += 1
+        _REUSABLE.move_to_end(key)
+    passed = [jnp.asarray(c) for c, b in zip(closed.consts, builtin) if not b]
+    out_tree = jax.tree.structure(out_shape)
+
+    def call(*args):
+        return jax.tree.unflatten(out_tree, run(passed, jax.tree.leaves(args)))
+
+    return call
 
 
 def doppler(v, n):

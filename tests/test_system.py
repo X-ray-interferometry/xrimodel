@@ -220,3 +220,59 @@ def test_kepler_orbit(e):
     assert np.allclose(1.4 * s["v1"] + 0.6 * s["v2"], 0.0, atol=1e-9)
     assert r.min() == pytest.approx(a * (1 - e), rel=1e-3)
 
+
+def test_reusable_jit_never_reuses_stale_values():
+    """A cached program is only reused when everything built into it matches: arrays
+    closed over (passed as arguments), arrays inside a nested jit and small 0/1 arrays
+    (built in, part of the key), and scalar literals (part of the program text)."""
+    import jax
+    import jax.numpy as jnp
+
+    from xrimodel.engine.raytrace import reusable_jit
+
+    x = jnp.linspace(0.0, 1.0, 5)
+
+    def make(arr, inner, small, lit):
+        arr, inner, small = jnp.asarray(arr), jnp.asarray(inner), jnp.asarray(small)
+
+        def fn(v):
+            w = jax.jit(lambda t: t * inner)(v)  # inner: a constant of the nested jaxpr
+            return {"y": v * arr + w + small[0] + lit}
+
+        return fn, lambda v: v * arr + v * inner + small[0] + lit
+
+    cases = [([2.0] * 5, [3.0] * 5, [0.0, 1.0], 0.5), ([7.0] * 5, [3.0] * 5, [0.0, 1.0], 0.5),
+             ([7.0] * 5, [4.0] * 5, [0.0, 1.0], 0.5), ([7.0] * 5, [4.0] * 5, [1.0, 1.0], 0.5),
+             ([7.0] * 5, [4.0] * 5, [1.0, 1.0], 0.25)]
+    for c in cases + cases[::-1]:
+        fn, ref = make(*c)
+        assert np.allclose(reusable_jit(fn, x)(x)["y"], ref(x), rtol=1e-14, atol=0)
+
+
+def test_renders_reuse_the_compiled_tracer():
+    """Scenes that differ only in parameter values share one compiled tracer, with the
+    same maps as compiling for each scene alone."""
+    from xrimodel.engine import raytrace, system
+
+    def scene(n0, inc, r_lamp):
+        lamp = Lamp(name="lamp", spectrum=LAMP, position=(r_lamp, 0.0, 0.0))
+        gas = Shell(name="gas", r_in=0.05, r_out=1.0, n0=n0, index=1.0, absorption="neutral",
+                    v_r=300.0, n_fine=48)
+        sysm = System3D(name="s", length_unit="Rsun", inclination=inc, lamps=[lamp],
+                        volumes=[gas], extent=1.05, supersample=1, chunk=256)
+        return _render(sysm, xm.RegularGrid(nx=12, ny=12, scale=10.0))
+
+    scene(1e11, 30.0, 0.1)  # compile
+    hits = raytrace.reuse_stats["hits"]
+    m = scene(2e11, 50.0, 0.2)
+    assert raytrace.reuse_stats["hits"] - hits == 2  # column grid and tracer
+    raytrace._REUSABLE.clear()
+    misses = raytrace.reuse_stats["misses"]
+    fresh = scene(2e11, 50.0, 0.2)
+    assert raytrace.reuse_stats["misses"] - misses == 2
+    for a, b in zip(m.layers, fresh.layers):
+        assert a.name == b.name
+        for k in b.maps:
+            assert np.array_equal(a.maps[k], b.maps[k]), (a.name, k)
+    assert system._LITERAL_PARAMS  # exponents stay literals
+

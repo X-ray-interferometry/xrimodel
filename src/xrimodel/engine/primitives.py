@@ -345,16 +345,19 @@ class RocheLobe(_Body):
     def build(self, L, mass_msun):
         phi, level, t_l1, axis, d, a, cm = self.potential(L)
         axis_j, cm_j = jnp.asarray(axis), jnp.asarray(cm)
+        # numbers found by bisection, as arrays: a literal in the traced program would make
+        # each orbital phase compile its own tracer
+        level_j, t_j, a_j = (jnp.asarray(float(x)) for x in (level, t_l1, a))
 
         def inside(p):
-            u = (p - cm_j) / a
+            u = (p - cm_j) / a_j
             du = u - d
-            return ((phi(u) < level) & (jnp.sum(du * axis_j, axis=-1) < t_l1)
-                    & (jnp.sum(du * du, axis=-1) < t_l1**2))
+            return ((phi(u) < level_j) & (jnp.sum(du * axis_j, axis=-1) < t_j)
+                    & (jnp.sum(du * du, axis=-1) < t_j**2))
 
         return self._built(
-            inside=inside, field=lambda p: phi((p - cm_j) / a), velocity=self._velocity(L),
-            bound=dict(kind="sphere", centre=jnp.asarray(cm + d * a), radius=t_l1 * a,
+            inside=inside, field=lambda p: phi((p - cm_j) / a_j), velocity=self._velocity(L),
+            bound=dict(kind="sphere", centre=jnp.asarray(cm + d * a), radius=t_j * a_j,
                        n=self.n_samples),
             emission=self._surface_emission(), t_l1=t_l1, a=a)
 
