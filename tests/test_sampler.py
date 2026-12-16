@@ -119,3 +119,152 @@ def test_psd_span_gives_one_light_curve_for_any_window():
     assert np.allclose(d.prepare(0.0, 500.0)(t), d.prepare(250.0, 1000.0)(t))
     with pytest.raises(ValueError):
         d.prepare(900.0, 1100.0)
+
+
+def _expected_counts(lc, a, b, n=200001):
+    t = np.linspace(a, b, n)
+    return np.trapezoid(lc(t), t)
+
+
+def test_direct_sampling_follows_delayed_driver():
+    """Counts per pixel and the arrival-time profile follow integral of D(t - delay)."""
+    lc = xm.LightCurve([0.0, 100.0, 150.0, 300.0, 400.0], [0.2, 3.0, 0.0, 0.0, 1.5], name="lc")
+    grid = xm.RegularGrid(nx=2, ny=1, scale=1.0)
+    e = xm.energy_grid(1.0, 10.0, 0.1)
+    m = xm.Model(ra=0.0, dec=0.0)
+    m.add_driver(lc)
+    m.add(xm.SpecMapLayer("two", grid, [xm.powerlaw(e, 2.0)],
+                          {"NORM": np.array([30.0, 60.0]), "DELAY": np.array([0.0, 40.0])},
+                          driver="lc"))
+    ph = xm.sample_photons(m, 50.0, 350.0, area=10.0, rng=7)
+    xc, _ = grid.centres()
+    for p, (norm, d) in enumerate([(30.0, 0.0), (60.0, 40.0)]):
+        sel = np.abs(ph.x - xc[p]) < 0.5
+        exp_n = 10.0 * norm * _expected_counts(lc, 50.0 - d, 350.0 - d)
+        assert abs(sel.sum() - exp_n) < 5 * np.sqrt(exp_n)
+        tb = np.linspace(50.0, 350.0, 31)
+        got, _ = np.histogram(ph.time[sel], tb)
+        want = np.array([10.0 * norm * _expected_counts(lc, a - d, b - d, 2001)
+                         for a, b in zip(tb[:-1], tb[1:])])
+        assert np.all(np.abs(got - want) < 5 * np.sqrt(want) + 3)
+    # the driver is zero on [150, 300]: no emission from the undelayed pixel there
+    t0 = ph.time[np.abs(ph.x - xc[0]) < 0.5]
+    assert not np.any((t0 > 150.0) & (t0 < 300.0))
+
+
+@pytest.mark.parametrize("abs_model", ["powerlaw-approx", "edge-test"])
+def test_direct_sampling_absorbed_spectrum(abs_model, monkeypatch):
+    """The absorbed spectrum, band by band, including a cross-section with an edge (where
+    transmission drops with energy), so the transmission bound must not undercut it."""
+    from xrimodel.format import spectra
+
+    def edge(e):
+        e = np.asarray(e, float)
+        return 2.4e-22 * e ** (-8 / 3) * np.where(e > 3.0, 4.0, 1.0)
+
+    monkeypatch.setitem(spectra.ABS_MODELS, "edge-test", edge)
+    e = xm.energy_grid(1.0, 8.0, 0.05)
+    tmpl = xm.powerlaw(e, 1.5)
+    grid = xm.RegularGrid(nx=1, ny=1, scale=1.0)
+    m = xm.Model(ra=0.0, dec=0.0)
+    nh, ne, g, flux, dur = 2e22, 5e23, 1.1, 200.0, 200.0
+    m.add(xm.SpecMapLayer("abs", grid, [tmpl], {"NORM": np.array([flux]), "NH": np.array([nh]),
+                                                "NE": np.array([ne]), "G": np.array([g])},
+                          abs_model=abs_model))
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ph = xm.sample_photons(m, 0.0, dur, area=1.0, rng=8)
+    sig = spectra.ABS_MODELS[abs_model]
+    bands = np.linspace(1.1, 8.8, 15)
+    eo = np.linspace(1.1, 8.8, 400001)  # observed energies
+    dens = np.interp(eo / g, tmpl.centres, tmpl.normalised().values) / g \
+        * np.exp(-nh * sig(eo) - ne * spectra.sigma_kn(eo))
+    got, _ = np.histogram(ph.energy, bands)
+    for (a, b), n in zip(zip(bands[:-1], bands[1:]), got):
+        s = (eo >= a) & (eo < b)
+        want = flux * dur * np.trapezoid(dens[s], eo[s])
+        assert abs(n - want) < 5 * np.sqrt(want) + 0.01 * want, (a, b, n, want)
+
+
+def test_periodic_driver_with_period_derivative_uses_thinning():
+    lc = xm.LightCurve([0.0, 0.5], [0.5, 1.5], name="pul", periodic=True, period=7.0,
+                       dperiod=(1e-4,))
+    assert lc.table(0.0, 100.0) is None
+    m = xm.Model(ra=0.0, dec=0.0)
+    m.add_driver(lc)
+    m.add(xm.SeparableLayer("p", xm.powerlaw(xm.energy_grid(), 2.0, 1.0), driver="pul"))
+    ph = xm.sample_photons(m, 0.0, 1000.0, area=50.0, rng=9)
+    want = m.layers[0].mean_photon_flux() * 50.0 * _expected_counts(lc, 0.0, 1000.0)
+    assert abs(len(ph) - want) < 5 * np.sqrt(want)
+
+
+def _rough_arf():
+    """An awkward effective area: steps misaligned with spectral bins, a gap, a cliff."""
+    rng = np.random.default_rng(0)
+    edges = np.arange(0.5, 11.0, 0.037)
+    v = 100.0 * rng.uniform(0.2, 1.0, edges.size - 1) * np.exp(-((edges[:-1] - 1.5) / 4.0) ** 2)
+    v[(edges[:-1] > 4.0) & (edges[:-1] < 4.6)] = 0.0
+    v[edges[:-1] > 9.0] *= 0.01
+    return xm.EffectiveArea(edges, v)
+
+
+def test_effective_area_lookup_and_range_max():
+    arf = _rough_arf()
+    lo, hi = arf.edges[:-1], arf.edges[1:]
+    e = np.concatenate([arf.edges, np.random.default_rng(1).uniform(0.0, 12.0, 2000)])
+    row = np.searchsorted(hi, e, side="right")  # XRISALIS' convention
+    inside = (e >= lo[0]) & (row < hi.size)
+    assert np.array_equal(arf(e), np.where(inside, arf.values[np.where(inside, row, 0)], 0.0))
+    r = np.random.default_rng(2)
+    a = r.uniform(0.0, 11.5, 3000)
+    b = a + r.exponential(0.5, a.size)
+    got = arf.range_max(a, b)
+    for ai, bi, gi in zip(a, b, got):
+        sel = (hi > ai) & (lo <= bi)
+        assert gi == (arf.values[sel].max() if sel.any() else 0.0)
+    gap = xm.EffectiveArea.from_bins([1.0, 2.0, 5.0], [2.0, 3.0, 6.0], [1.0, 2.0, 3.0])
+    assert np.allclose(gap.edges, [1, 2, 3, 5, 6]) and np.allclose(gap.values, [1, 2, 0, 3])
+
+
+def test_effective_area_matches_thinning_on_peak_area():
+    """Sampling with an EffectiveArea equals sampling on its peak area and keeping each
+    photon with probability A(E)/A_max, for every layer type and sampling path."""
+    import warnings
+
+    arf = _rough_arf()
+    e = xm.energy_grid(0.4, 11.0, 0.05)
+    m = xm.Model(ra=0.0, dec=0.0)
+    m.add_driver(xm.LightCurve([0.0, 300.0, 600.0], [0.5, 2.0, 0.8], name="lc"))
+    m.add_driver(xm.LightCurve([0.0, 0.5], [0.4, 1.6], name="pul", periodic=True,
+                               period=37.0, dperiod=(1e-5,)))
+    m.add(xm.SeparableLayer("point", xm.powerlaw(e, 1.8, 2.0), driver="lc"))
+    grid = xm.RegularGrid(nx=3, ny=3, scale=1.0)
+    img = np.arange(1.0, 10.0)
+    m.add(xm.SeparableLayer("ext", xm.powerlaw(e, 2.5, 1.0), grid, img, driver="pul"))
+    m.add(xm.SpecCubeLayer("cube", grid, e, np.outer(xm.powerlaw(e, 1.5, 0.1).values, img)))
+    m.add(xm.SpecMapLayer("map", grid, [xm.powerlaw(e, 2.0), xm.gaussian_line(e, 6.4, 0.05)],
+                          {"NORM": img / 3, "G": np.linspace(0.8, 1.3, 9),
+                           "SIGMA": np.full(9, 0.01), "NH": np.geomspace(1e20, 5e22, 9),
+                           "NE": np.full(9, 2e23), "DELAY": np.linspace(0.0, 80.0, 9),
+                           "TIDX": np.arange(9) % 2}, driver="lc"))
+    n = 60000
+    r = np.random.default_rng(3)
+    m.add(xm.PhotonLayer("phot", np.sort(r.uniform(0.0, 600.0, n)), np.zeros(n), np.zeros(n),
+                         r.uniform(0.5, 11.0, n), area=500.0, tstart=0.0, tstop=600.0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        direct = xm.sample_photons(m, 0.0, 600.0, area=arf, rng=4)
+    ref = xm.sample_photons(m, 0.0, 600.0, area=arf.max, rng=5)
+    ref = ref.select(np.random.default_rng(6).random(len(ref)) * arf.max < arf(ref.energy))
+    bands = np.array([0.4, 1.0, 1.5, 2.0, 3.0, 4.0, 4.6, 6.0, 6.6, 8.0, 9.0, 12.0])
+    for li, name in enumerate(direct.layer_names):
+        a, _ = np.histogram(direct.energy[direct.layer == li], bands)
+        b, _ = np.histogram(ref.energy[ref.layer == li], bands)
+        assert a.sum() > 1000, name
+        assert np.all(np.abs(a - b) < 5 * np.sqrt(a + b + 1)), (name, a, b)
+        ta, _ = np.histogram(direct.time[direct.layer == li], np.linspace(0, 600, 7))
+        tb, _ = np.histogram(ref.time[ref.layer == li], np.linspace(0, 600, 7))
+        assert np.all(np.abs(ta - tb) < 5 * np.sqrt(ta + tb + 1)), (name, ta, tb)
+    assert np.all(arf(direct.energy) > 0)  # nothing drawn where the area is zero

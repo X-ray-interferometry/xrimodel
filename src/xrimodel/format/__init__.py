@@ -15,7 +15,7 @@ from .drivers import (
 from .grid import QuadtreeGrid, RegularGrid, offsets_to_radec, radec_to_offsets
 from .io import read_model, specmap_projection, write_model
 from .layers import Model, PhotonLayer, SeparableLayer, SpecCubeLayer, SpecMapLayer
-from .sampler import Photons, sample_photons, transfer_function
+from .sampler import EffectiveArea, Photons, sample_photons, transfer_function
 from .spectra import (
     Spectrum,
     blackbody,
@@ -32,7 +32,7 @@ __all__ = [
     "Model",
     "PSDDriver",
     "PhotonLayer",
-    "Photons",
+    "EffectiveArea", "Photons",
     "QuadtreeGrid",
     "RegularGrid",
     "SeparableLayer",

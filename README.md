@@ -59,6 +59,9 @@ image = photons.to_xrisalis_image()   # for the current XRISALIS API
 `examples/quickstart.py` runs this and plots the disc's G map, the photon spectrum and the
 light curves (the line lags the corona).
 
+`area` may also be an `xm.EffectiveArea` (e.g. a total ARF), so that only the photons it
+collects are drawn.
+
 ## 3-D scenes
 
 `System3D` composes a scene from named parts in a 3-D frame (a length unit, inclination,

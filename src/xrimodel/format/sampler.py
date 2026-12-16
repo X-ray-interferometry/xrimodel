@@ -3,13 +3,22 @@
 Each layer is an inhomogeneous Poisson process. Pixel p of a layer has rate
 ``R_p * D(t - tau_p)``: its mean photon flux R_p times the collecting area, modulated
 by the layer's driver D, delayed by the pixel's light-travel delay tau_p (0 unless a
-SpecMap layer has a DELAY map). Arrival times come from Lewis-Shedler thinning:
-candidates at the constant rate R_p * max(D) are kept with probability
-D(t - tau_p) / max(D). This is exact and needs no time x space cube.
+SpecMap layer has a DELAY map).
+
+Drivers that are piecewise linear (constant, tabulated and PSD light curves, periodic ones
+without a period derivative) are sampled directly: pixel p receives a Poisson number of
+photons with mean R_p * integral of D over [t0 - tau_p, t1 - tau_p], and each arrival time
+inverts that integral exactly. SpecMap layers are split further into (pixel, template
+bin) cells whose means include a bound on the transmission through the pixel's columns,
+so only a small fraction of photons is then rejected by absorption (the exact
+transmission at its energy over the bound). Other drivers fall back to Lewis-Shedler
+thinning: candidates at the constant rate R_p * max(D), kept with probability
+D(t - tau_p) / max(D). Both are exact and need no time x space cube.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -61,6 +70,104 @@ class Photons:
         return im
 
 
+@dataclass
+class EffectiveArea:
+    """An energy-dependent collecting area (cm^2), constant on energy bins as in an ARF:
+    ``values[i]`` on [``edges[i]``, ``edges[i+1]``) keV, zero outside.
+
+    Pass one as ``area`` to :func:`sample_photons` to draw only the photons a detector
+    with this area collects, instead of drawing on the peak area and discarding the rest.
+    """
+
+    edges: np.ndarray
+    values: np.ndarray
+
+    def __post_init__(self):
+        self.edges = np.asarray(self.edges, float)
+        self.values = np.asarray(self.values, float)
+        if self.edges.ndim != 1 or self.values.shape != (self.edges.size - 1,):
+            raise ValueError("EffectiveArea needs n+1 edges and n values")
+        if np.any(np.diff(self.edges) <= 0):
+            raise ValueError("EffectiveArea edges must be strictly ascending")
+        if np.any(self.values < 0):
+            raise ValueError("EffectiveArea values must be non-negative")
+        # sparse table of range maxima: level j holds max(values[i : i + 2^j])
+        levels = [self.values]
+        while 2 ** len(levels) <= self.values.size:
+            w = 2 ** (len(levels) - 1)
+            prev = levels[-1]
+            levels.append(np.maximum(prev[:-w], prev[w:]))
+        self._levels = levels
+
+    @classmethod
+    def from_bins(cls, energ_lo, energ_hi, values):
+        """From ARF-style bin bounds; gaps between bins get zero area."""
+        lo, hi = np.asarray(energ_lo, float), np.asarray(energ_hi, float)
+        v = np.asarray(values, float)
+        if np.any(hi <= lo) or np.any(lo[1:] < hi[:-1] - 1e-12 * hi[:-1]):
+            raise ValueError("bins must be ascending and must not overlap")
+        gap = lo[1:] > hi[:-1] * (1 + 1e-12)
+        edges = [lo[0]]
+        vals = []
+        for i in range(lo.size):
+            if i and gap[i - 1]:
+                edges.append(lo[i])
+                vals.append(0.0)
+            edges.append(hi[i])
+            vals.append(v[i])
+        return cls(np.array(edges), np.array(vals))
+
+    @property
+    def max(self) -> float:
+        return float(self.values.max()) if self.values.size else 0.0
+
+    def __call__(self, e) -> np.ndarray:
+        e = np.asarray(e, float)
+        i = np.searchsorted(self.edges, e, side="right") - 1
+        ok = (i >= 0) & (i < self.values.size)
+        return np.where(ok, self.values[np.clip(i, 0, self.values.size - 1)], 0.0)
+
+    def range_max(self, a, b) -> np.ndarray:
+        """Largest area on [a, b] (elementwise; zero where the range misses the bins)."""
+        a, b = np.broadcast_arrays(np.asarray(a, float), np.asarray(b, float))
+        n = self.values.size
+        ia = np.clip(np.searchsorted(self.edges, a, side="right") - 1, 0, n - 1)
+        ib = np.clip(np.searchsorted(self.edges, b, side="right") - 1, 0, n - 1)
+        ib = np.maximum(ib, ia)
+        j = np.floor(np.log2(ib - ia + 1)).astype(int)
+        out = np.zeros(a.shape)
+        for lev in np.unique(j):
+            sel = j == lev
+            tab = self._levels[lev]
+            out[sel] = np.maximum(tab[ia[sel]], tab[ib[sel] - 2 ** lev + 1])
+        return np.where((b < self.edges[0]) | (a >= self.edges[-1]), 0.0, out)
+
+
+class _ConstantArea:
+    """A plain collecting area, with the interface of :class:`EffectiveArea`."""
+
+    def __init__(self, value):
+        self.value = float(value)
+        self.max = self.value
+
+    def __call__(self, e):
+        return np.full(np.shape(e), self.value)
+
+    def range_max(self, a, b):
+        return np.full(np.broadcast(np.asarray(a), np.asarray(b)).shape, self.value)
+
+
+def _as_area(area):
+    return area if isinstance(area, EffectiveArea) else _ConstantArea(area)
+
+
+def _keep_by_area(eff, e, bound, rng):
+    """Mask keeping photons with probability A(E) / bound (all, for a constant area)."""
+    if isinstance(eff, _ConstantArea):
+        return np.ones(np.size(e), bool)
+    return rng.random(np.size(e)) * bound < eff(e)
+
+
 def _uniform_in_pixel(xc, yc, size, rng):
     return xc + (rng.random(xc.size) - 0.5) * size, yc + (rng.random(xc.size) - 0.5) * size
 
@@ -78,10 +185,13 @@ def sample_photons(model: Model, t0: float, t1: float, area: float, rng=None,
                    layers=None) -> Photons:
     """Sample photons arriving in [t0, t1] (s) on a collecting area (cm^2).
 
-    ``rng`` is a numpy Generator or a seed. ``layers`` optionally restricts sampling to
+    ``area`` is a number or an :class:`EffectiveArea` (an energy-dependent area, e.g. a
+    total ARF): with one, only the photons it collects are drawn. ``rng`` is a numpy
+    Generator or a seed. ``layers`` optionally restricts sampling to
     the named layers. Detector and mirror responses are applied by the simulator.
     """
     rng = np.random.default_rng(rng)
+    area = _as_area(area)
     model.validate()
     out = {k: [] for k in ("time", "x", "y", "energy", "layer")}
     names = [lay.name for lay in model.layers]
@@ -108,10 +218,11 @@ def sample_photons(model: Model, t0: float, t1: float, area: float, rng=None,
 
 
 def _sample_photon_layer(lay: PhotonLayer, t0, t1, area, rng):
-    if area > lay.area * (1 + 1e-12):
+    if area.max > lay.area * (1 + 1e-12):
         raise ValueError(f"layer {lay.name!r} holds photons for {lay.area} cm^2; "
-                         f"cannot sample a larger area ({area} cm^2)")
-    sel = (lay.time >= t0) & (lay.time < t1) & (rng.random(lay.time.size) < area / lay.area)
+                         f"cannot sample a larger area ({area.max} cm^2)")
+    sel = (lay.time >= t0) & (lay.time < t1) \
+        & (rng.random(lay.time.size) * lay.area < area(lay.energy))
     return lay.time[sel], lay.x[sel], lay.y[sel], lay.energy[sel]
 
 
@@ -142,21 +253,30 @@ def _prepare_drivers(model, active, t0, t1):
 def _sample_rate_layer(lay, prepared, t0, t1, area, rng):
     drv_name = getattr(lay, "driver", None)
     driver = prepared[drv_name] if drv_name else Constant()
+    lo, hi = _emission_window(lay, t0, t1)
+    table = driver.table(lo, hi)
+    if table is not None:
+        return _sample_direct(lay, _Cumulative(*table), t0, t1, area, rng)
+    return _sample_thinned(lay, driver, t0, t1, area, rng)
+
+
+def _sample_thinned(lay, driver, t0, t1, area, rng):
     dmax = driver.max_on(*_emission_window(lay, t0, t1))
     if dmax <= 0:
         return None
 
-    rate = lay.mean_photon_flux() * area
+    rate = lay.mean_photon_flux() * area.max
     n = rng.poisson(rate * (t1 - t0) * dmax)
     if n == 0:
         return None
-    if n <= _CHUNK:
-        return _draw(lay, driver, dmax, n, t0, t1, rng)
-    # many candidates (bright or heavily absorbed layers): draw in chunks, so memory
-    # follows the photons that survive thinning and absorption rather than the candidates
-    parts = [_draw(lay, driver, dmax, min(_CHUNK, n - k), t0, t1, rng)
-             for k in range(0, n, _CHUNK)]
-    return tuple(np.concatenate([p[i] for p in parts]) for i in range(4))
+    # draw in chunks, so memory follows the photons that survive thinning, absorption
+    # and the effective area rather than the candidates
+    parts = []
+    for k in range(0, n, _CHUNK):
+        t, x, y, e = _draw(lay, driver, dmax, min(_CHUNK, n - k), t0, t1, rng)
+        keep = _keep_by_area(area, e, area.max, rng)
+        parts.append((t[keep], x[keep], y[keep], e[keep]))
+    return _concat(parts)
 
 
 _CHUNK = 2_000_000
@@ -215,6 +335,203 @@ def _draw(lay, driver, dmax, n, t0, t1, rng):
         return t, x, y, e
 
     raise TypeError(f"cannot sample layer of type {type(lay).__name__}")
+
+
+# --------------------------------------------------------------------------- direct sampling
+
+
+class _Cumulative:
+    """Integral C(t) of a piecewise-linear driver (nodes t, values f), and its inverse."""
+
+    def __init__(self, t, f):
+        self.t, self.f = np.asarray(t, float), np.asarray(f, float)
+        h = np.diff(self.t)
+        self.slope = np.where(h > 0, np.diff(self.f) / np.where(h > 0, h, 1.0), 0.0)
+        self.c = np.concatenate([[0.0], np.cumsum(0.5 * (self.f[1:] + self.f[:-1]) * h)])
+
+    def at(self, x):
+        x = np.clip(x, self.t[0], self.t[-1])
+        i = np.clip(np.searchsorted(self.t, x, side="right") - 1, 0, self.t.size - 2)
+        s = x - self.t[i]
+        return self.c[i] + self.f[i] * s + 0.5 * self.slope[i] * s * s
+
+    def inverse(self, u):
+        """t with C(t) = u: on each segment, f s + a s^2 / 2 = r, solved stably."""
+        u = np.clip(u, 0.0, self.c[-1])
+        i = np.clip(np.searchsorted(self.c, u, side="right") - 1, 0, self.t.size - 2)
+        r = u - self.c[i]
+        fi = self.f[i]
+        den = fi + np.sqrt(np.maximum(fi * fi + 2.0 * self.slope[i] * r, 0.0))
+        s = np.where(den > 0, 2.0 * r / np.where(den > 0, den, 1.0), 0.0)
+        return self.t[i] + np.clip(s, 0.0, self.t[i + 1] - self.t[i])
+
+
+def _split_cells(counts, chunk):
+    """Flat cell indices, one per photon, in pieces of about ``chunk`` photons."""
+    cs = np.cumsum(counts)
+    total = int(cs[-1]) if cs.size else 0
+    cuts = np.searchsorted(cs, np.arange(chunk, total, chunk), side="left") + 1
+    for a, b in zip(np.concatenate([[0], cuts]), np.concatenate([cuts, [counts.size]])):
+        if b > a:
+            yield np.repeat(np.arange(a, b), counts[a:b])
+
+
+class _TransmissionBound:
+    """Upper bound of exp(-NH sigma(E) - NE sigma_KN(E)) for observed energies up to b.
+
+    The bound uses the smallest cross-section at any energy below b, from a fine table's
+    running minimum (with a margin for its spacing), so it holds for cross-sections with
+    edges, where transmission is not monotonic in energy.
+    """
+
+    def __init__(self, lay, active, n_sigma=8.0):
+        m = lay.maps
+        self.nh, self.ne = m["NH"][active], m["NE"][active]
+        g, sig = m["G"][active], m["SIGMA"][active]
+        self.scale = g * (1.0 + n_sigma * sig)  # beyond n_sigma, broadening is ignored
+        self.sigma = cross_section(lay.abs_model)
+        e_lo = min(t.edges[0] for t in lay.templates) * g.min() \
+            * max(1.0 - n_sigma * sig.max(), 1e-3)
+        e_hi = max(t.edges[-1] for t in lay.templates) * self.scale.max()
+        step = 2e-4  # in ln E; the margin below covers sigma ~ E^-3 over one step
+        n = int(np.ceil(np.log(e_hi / e_lo) / step)) + 2
+        self.grid = np.geomspace(e_lo / 1.001, e_hi * 1.001, n)
+        self.min_abs = np.minimum.accumulate(self.sigma(self.grid)) * (1.0 - 2e-3)
+
+    def bound(self, pl, e_rest_hi):
+        """(len(pl), len(e_rest_hi)) bounds for pixels ``pl`` and upper rest-frame edges."""
+        b = self.scale[pl, None] * e_rest_hi[None, :]
+        j = np.minimum(np.searchsorted(self.grid, b), self.grid.size - 1)
+        return np.exp(-self.nh[pl, None] * self.min_abs[j] - self.ne[pl, None] * sigma_kn(b))
+
+    def transmission(self, pix_local, e):
+        return np.exp(-self.nh[pix_local] * self.sigma(e) - self.ne[pix_local] * sigma_kn(e))
+
+
+def _times(cum, c_lo, dc, rng, delay=0.0):
+    """Arrival times: emission times drawn from the driver over each window, plus delays."""
+    return cum.inverse(c_lo + rng.random(np.size(dc)) * dc) + delay
+
+
+def _sample_direct(lay, cum, t0, t1, area, rng):
+    if isinstance(lay, SeparableLayer):
+        c_lo = cum.at(t0)
+        dc = cum.at(t1) - c_lo
+        if dc <= 0:
+            return None
+        sp = lay.spectrum
+        a_bin = area.range_max(sp.edges[:-1], sp.edges[1:])  # per spectrum bin
+        counts = rng.poisson(sp.values * sp.widths * a_bin * dc)
+        parts = []
+        for kb in _split_cells(counts, _CHUNK):
+            m = kb.size
+            t = _times(cum, c_lo, np.full(m, dc), rng)
+            e = sp.edges[kb] + rng.random(m) * sp.widths[kb]
+            keep = _keep_by_area(area, e, a_bin[kb], rng)
+            t, e, m = t[keep], e[keep], int(keep.sum())
+            if lay.grid is None:
+                x, y = np.full(m, lay.x), np.full(m, lay.y)
+            else:
+                p = rng.choice(lay.grid.n, size=m, p=lay.image / lay.image.sum())
+                xc, yc = lay.grid.centres()
+                x, y = _uniform_in_pixel(xc[p], yc[p], lay.grid.sizes()[p], rng)
+            parts.append((t, x, y, e))
+        return _concat(parts) if parts else None
+
+    if isinstance(lay, SpecCubeLayer):
+        c_lo = cum.at(t0)
+        dc = cum.at(t1) - c_lo
+        if dc <= 0:
+            return None
+        a_bin = area.range_max(lay.energy_edges[:-1], lay.energy_edges[1:])
+        counts = rng.poisson((lay.bin_flux() * a_bin[:, None]).ravel() * dc)
+        xc, yc = lay.grid.centres()
+        size = lay.grid.sizes()
+        de = np.diff(lay.energy_edges)
+        parts = []
+        for cells in _split_cells(counts, _CHUNK):
+            ebin, p = np.divmod(cells, lay.grid.n)
+            e = lay.energy_edges[ebin] + rng.random(cells.size) * de[ebin]
+            keep = _keep_by_area(area, e, a_bin[ebin], rng)
+            ebin, p, e = ebin[keep], p[keep], e[keep]
+            t = _times(cum, c_lo, np.full(e.size, dc), rng)
+            x, y = _uniform_in_pixel(xc[p], yc[p], size[p], rng)
+            parts.append((t, x, y, e))
+        return _concat(parts) if parts else None
+
+    if isinstance(lay, SpecMapLayer):
+        return _sample_specmap_direct(lay, cum, t0, t1, area, rng)
+
+    raise TypeError(f"cannot sample layer of type {type(lay).__name__}")
+
+
+_CELL_BLOCK = 4_000_000  # (pixel, energy bin) cells per block
+
+
+def _sample_specmap_direct(lay, cum, t0, t1, area, rng):
+    m = lay.maps
+    active = np.flatnonzero(m["NORM"] > 0)
+    if active.size == 0:
+        return None
+    tau = m["DELAY"][active]
+    c_lo = cum.at(t0 - tau)
+    dc = cum.at(t1 - tau) - c_lo  # driver integral over each pixel's window
+    rate = m["NORM"][active] * dc  # per unit area
+    absorbed = bool(np.any(m["NH"][active] > 0) or np.any(m["NE"][active] > 0))
+    env = _TransmissionBound(lay, active) if absorbed else None
+    tidx = m["TIDX"][active].astype(int)
+    xc, yc = lay.grid.centres()
+    size = lay.grid.sizes()
+    g, sig = m["G"], m["SIGMA"]
+    reach_lo = g[active] * np.maximum(1.0 - 8.0 * sig[active], 0.0)  # energy reach of
+    reach_hi = g[active] * (1.0 + 8.0 * sig[active])                 # rest-frame 1 keV
+    parts, over = [], 0
+    for k, tmpl in enumerate(lay.templates):
+        prob = tmpl.values * tmpl.widths
+        prob = prob / prob.sum()
+        bins = np.flatnonzero(prob > 0)
+        pk = np.flatnonzero((tidx == k) & (rate > 0))
+        step = max(1, _CELL_BLOCK // max(bins.size, 1))
+        for b0 in range(0, pk.size, step):
+            blk = pk[b0:b0 + step]  # indices into ``active``
+            lam = rate[blk, None] * prob[None, bins]
+            bnd = env.bound(blk, tmpl.edges[bins + 1]) if env else None
+            if bnd is not None:
+                lam = lam * bnd
+            a_bnd = area.range_max(reach_lo[blk, None] * tmpl.edges[None, bins],
+                                   reach_hi[blk, None] * tmpl.edges[None, bins + 1])
+            lam = lam * a_bnd
+            counts = rng.poisson(lam).ravel()
+            for cells in _split_cells(counts, _CHUNK):
+                bi, ki = np.divmod(cells, bins.size)
+                pl = blk[bi]
+                pix = active[pl]
+                kb = bins[ki]
+                t = _times(cum, c_lo[pl], dc[pl], rng, tau[pl])
+                e = (tmpl.edges[kb] + rng.random(cells.size) * tmpl.widths[kb]) * g[pix]
+                s = sig[pix]
+                if np.any(s > 0):
+                    e = np.abs(e * (1.0 + s * rng.standard_normal(e.size)))
+                ratio = np.ones(e.size)
+                if env is not None:
+                    ratio = env.transmission(pl, e) / bnd[bi, ki]
+                if not isinstance(area, _ConstantArea):
+                    ratio = ratio * area(e) / a_bnd[bi, ki]
+                if env is not None or not isinstance(area, _ConstantArea):
+                    over += int(np.count_nonzero(ratio > 1.0 + 1e-9))
+                    keep = rng.random(e.size) < ratio
+                    pix, t, e = pix[keep], t[keep], e[keep]
+                x, y = _uniform_in_pixel(xc[pix], yc[pix], size[pix], rng)
+                parts.append((t, x, y, e))
+    if over:
+        warnings.warn(f"{lay.name}: {over} photons exceeded their transmission or "
+                      "effective-area bound (broadening beyond 8 sigma); they were kept "
+                      "slightly too often", stacklevel=3)
+    return _concat(parts) if parts else None
+
+
+def _concat(parts):
+    return tuple(np.concatenate([p[i] for p in parts]) for i in range(4))
 
 
 def transfer_function(layer: SpecMapLayer, energy_edges, delay_edges, chunk=4096):

@@ -37,6 +37,12 @@ class Driver:
         """An upper bound of the driver on [t0, t1], for Poisson thinning."""
         raise NotImplementedError  # pragma: no cover
 
+    def table(self, t0: float, t1: float):
+        """Nodes (t, D) on which the driver is exactly piecewise linear over [t0, t1], with
+        t[0] = t0 and t[-1] = t1, or None. With a table the sampler draws arrival times
+        from the driver's integral; without one it falls back to Poisson thinning."""
+        return None
+
 
 @dataclass
 class Constant(Driver):
@@ -47,6 +53,9 @@ class Constant(Driver):
 
     def max_on(self, t0, t1):
         return 1.0
+
+    def table(self, t0, t1):
+        return np.array([t0, t1], float), np.ones(2)
 
 
 @dataclass
@@ -88,6 +97,24 @@ class LightCurve(Driver):
             fp = np.concatenate([self.flux, [self.flux[0]]])
             return np.interp(self.phase(t), xp, fp)
         return np.interp(np.asarray(t, float), self.x, self.flux)
+
+    def table(self, t0, t1, max_nodes=4_000_000):
+        if self.periodic:
+            if len(self.dperiod) > 0 and self.dperiod[0]:
+                return None  # phase is quadratic in t: not piecewise linear
+            ph0, ph1 = self.phase0 + t0 / self.period, self.phase0 + t1 / self.period
+            if (ph1 - ph0 + 2) * self.x.size > max_nodes:
+                return None
+            cyc = np.arange(np.floor(ph0) - 1, np.ceil(ph1) + 1)
+            tn = ((cyc[:, None] + self.x[None, :]) - self.phase0).ravel() * self.period
+            fn = np.tile(self.flux, cyc.size)
+        else:
+            tn, fn = self.x, self.flux
+        inside = (tn > t0) & (tn < t1)
+        t = np.concatenate([[t0], tn[inside], [t1]])
+        f = np.concatenate([self(np.array([t0])), fn[inside], self(np.array([t1]))])
+        order = np.argsort(t, kind="stable")
+        return t[order], f[order]
 
     def max_on(self, t0, t1):
         if self.periodic:
@@ -177,6 +204,11 @@ class PSDDriver(Driver):
         if self._realised is None:
             raise RuntimeError("call prepare(t0, t1) first")
         return self._realised.max_on(t0, t1)
+
+    def table(self, t0, t1):
+        if self._realised is None:
+            raise RuntimeError("call prepare(t0, t1) first")
+        return self._realised.table(t0, t1)
 
 
 def broken_powerlaw_psd(f, rms, f_break, slope_low=0.0, slope_high=2.0):

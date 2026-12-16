@@ -7,6 +7,7 @@
 from ._version_info import version as __version__
 from .format import (
     Constant,
+    EffectiveArea,
     LightCurve,
     Model,
     PhotonLayer,
@@ -37,7 +38,7 @@ from .format import (
 )
 
 __all__ = [
-    "Constant", "LightCurve", "Model", "PSDDriver", "PhotonLayer", "Photons", "QuadtreeGrid",
+    "Constant", "LightCurve", "Model", "PSDDriver", "PhotonLayer", "EffectiveArea", "Photons", "QuadtreeGrid",
     "RegularGrid", "SeparableLayer", "SpecCubeLayer", "SpecMapLayer", "Spectrum", "__version__",
     "blackbody", "broken_powerlaw_psd", "cutoffpl", "diskbb", "energy_grid", "gaussian_line", "lorentzian_psd",
     "offsets_to_radec", "powerlaw", "powerlaw_psd", "radec_to_offsets", "read_model", "sample_photons", "specmap_projection",
