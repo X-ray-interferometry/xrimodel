@@ -82,6 +82,17 @@ sky position angle and offset) and ray-marches it along the line of sight:
 * `CustomBody` / `CustomVolume` take your own JAX functions (rendered, but not written to
   the ModelSpec).
 
+Pixels are traced adaptively: a first pass of `supersample` x `supersample` rays per
+pixel (default 1) finds the pixels where more rays would matter (an emitter's brightness
+varies or bends there by more than `refine_tol`, default 5%, or its Doppler factor by more
+than `refine_dg`, default 1e-4) and traces only those again with `supersample_max` x
+`supersample_max` rays (default 4). On the AGN and Cyg X-1 examples that refines 2-3% of
+the pixels (~1.2-1.4 rays per pixel) and matches uniform 4 x 4 to 0.1% in every layer's
+flux, where uniform 2 x 2 misses Cyg X-1's disc by 0.5% and the AGN's BLR by 13%, at about
+half its cost. `supersample_max=None` traces every pixel with `supersample` x `supersample`
+rays. Structure that no first-pass ray touches is not found, so the grid should resolve
+the smallest features.
+
 Shadows and the absorbing column between each illuminator and every emitter come from a
 precomputed grid around the illuminator; those columns are added to the emitter's NH
 (absorbing gas) and NE (all electrons: Klein-Nishina scattering out of the line of sight).
@@ -140,6 +151,12 @@ exponents (`index`, `beta`, `flare`), which stay built in for speed.
 `xrimodel.engine.enable_compilation_cache()` also keeps compiled programs on disk
 (`~/.cache/xrimodel/jax` by default), so a new process skips compiling scenes of a
 structure it has rendered before.
+
+The engine runs on a GPU when JAX has one (install JAX with CUDA support, e.g.
+`pip install "jax[cuda13]"`): a 200x200 render of the AGN example takes ~1 s on a laptop
+RTX 2060 against ~9 s on its CPU. A larger `System3D(chunk=...)` (rays traced at once)
+helps there: 16384 was fastest on that 6 GB card. Rounding differs between devices, so a
+few borderline pixels (3 of 40000 there) can be refined on one and not the other.
 
 ## Notebooks
 

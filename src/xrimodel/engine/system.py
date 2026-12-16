@@ -40,6 +40,18 @@ D(b, n)^2 (the lamp's beaming, the gas's collision rate, aberration); surfaces
 D(b_l, k)^3 gamma (1 - b.k) D(b, n)^3; own surface emission D(b, n)^3; moving knots
 D(b, n)^3. Ionisation parameters use the illuminators' unabsorbed luminosities.
 
+Each pixel is the sum of rays traced in two passes. The first traces ``supersample`` x
+``supersample`` rays per pixel (default 1); pixels where it shows that more rays would
+change the result are traced again with ``supersample_max`` x ``supersample_max`` rays
+(default 4). Those are pixels where an emitter's brightness varies within the pixel or
+bends between its neighbours by more than ``refine_tol`` (relative to the pixel, or for
+faint pixels to the emitter's mean), so limbs, edges, shadows and unresolved structure, or
+where its Doppler factor changes by more than ``refine_dg`` (line widths in SIGMA come
+from the spread across the pixel). Structure that no first-pass ray touches stays
+unseen, so the grid should resolve the smallest features. ``supersample_max=None`` (or
+not above ``supersample``) traces every pixel uniformly with ``supersample`` rays.
+``_last["refined"]`` holds the refined pixels.
+
 Layers: ``<system>_<lamp>`` (point sources), ``<system>_<body>`` (reflection),
 ``<system>_<volume><k>`` (scattering, split by the column in front of the emission: bin
 k of ``nh_bins``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
@@ -57,7 +69,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..format.grid import RegularGrid
+from ..format.grid import QuadtreeGrid, RegularGrid, decode_uniq, encode_uniq
 from ..format.layers import SpecMapLayer
 from ..format.spectra import Spectrum, gaussian_line, sigma_photoabs
 from ..units import C_CM_S, PC_CM, UAS_PER_RAD
@@ -153,7 +165,10 @@ class System3D:
     mu_edges: tuple = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
     absorb_illumination: bool = True
     column_grid: tuple = (48, 96, 128)  # (theta, phi, log r) cells around each illuminator
-    supersample: int = 2
+    supersample: int = 1  # rays per pixel side, first pass
+    supersample_max: int | None = 4  # rays per pixel side where the image needs more
+    refine_tol: float = 0.05  # relative brightness error that triggers refinement
+    refine_dg: float = 1e-4  # Doppler-factor change across a pixel that does
     chunk: int = 4096
 
     kind: ClassVar[str] = "system3d"
@@ -564,37 +579,62 @@ class System3D:
             return out
 
         # ---- trace sub-pixel rays over the grid, in chunks
-        xc, yc = scene.grid.centres()
-        size = scene.grid.sizes()
-        ss = self.supersample
-        uu = (np.arange(ss) + 0.5) / ss - 0.5
-        du, dv = (m.ravel() for m in np.meshgrid(uu, uu))
-        rx = (xc[:, None] + du[None, :] * size[:, None]).ravel()
-        ry = (yc[:, None] + dv[None, :] * size[:, None]).ravel()
-        area = np.repeat((size / ss / UAS_PER_RAD) ** 2, ss * ss)  # sr per sub-ray
-        nray = rx.size
-        chunks = []
-        if nray:  # compiled on first use, or reused from an earlier scene
-            traced = reusable_jit(trace, jnp.zeros(self.chunk), jnp.zeros(self.chunk), ill_grids)
-        for i0 in range(0, nray, self.chunk):
-            m = min(self.chunk, nray - i0)
-            pad = self.chunk - m
-            xs = np.pad(rx[i0:i0 + m], (0, pad), mode="edge")
-            ys = np.pad(ry[i0:i0 + m], (0, pad), mode="edge")
-            o = traced(jnp.asarray(xs), jnp.asarray(ys), ill_grids)
-            chunks.append({k: np.asarray(v)[:m] for k, v in o.items()})
-        res = {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]} if chunks else {}
+        grid = scene.grid
+        xc, yc = grid.centres()
+        size = grid.sizes()
+        npix = grid.n
+        ex = jnp.zeros(self.chunk)
+        traced = []  # the compiled tracer, made on first use
+
+        def trace_rays(rx, ry):
+            if not traced:
+                traced.append(reusable_jit(trace, ex, ex, ill_grids))
+            chunks = []
+            for i0 in range(0, rx.size, self.chunk):
+                m = min(self.chunk, rx.size - i0)
+                pad = self.chunk - m
+                xs = np.pad(rx[i0:i0 + m], (0, pad), mode="edge")
+                ys = np.pad(ry[i0:i0 + m], (0, pad), mode="edge")
+                o = traced[0](jnp.asarray(xs), jnp.asarray(ys), ill_grids)
+                chunks.append({k: np.asarray(v)[:m] for k, v in o.items()})
+            return {k: np.concatenate([c[k] for c in chunks]) for k in chunks[0]}
+
+        def sub_rays(pixels, ss):
+            """ss x ss rays on a regular sub-grid of each pixel: x, y, pixel, sr per ray."""
+            uu = (np.arange(ss) + 0.5) / ss - 0.5
+            du, dv = (m.ravel() for m in np.meshgrid(uu, uu))
+            sz = size[pixels]
+            return ((xc[pixels][:, None] + du[None, :] * sz[:, None]).ravel(),
+                    (yc[pixels][:, None] + dv[None, :] * sz[:, None]).ravel(),
+                    np.repeat(pixels, ss * ss), np.repeat((sz / ss / UAS_PER_RAD) ** 2, ss * ss))
+
+        ss0 = self.supersample
+        rx, ry, ray_pix, area = sub_rays(np.arange(npix), ss0)
+        res = trace_rays(rx, ry) if rx.size else {}
+        refined = np.zeros(npix, bool)
+        if res and self.supersample_max and self.supersample_max > ss0:
+            refined = _needs_refinement(res, grid, ss0, self.refine_tol, self.refine_dg)
+            if refined.any():
+                rx2, ry2, pix2, area2 = sub_rays(np.flatnonzero(refined), self.supersample_max)
+                res2 = trace_rays(rx2, ry2)
+                keep = ~refined[ray_pix]
+                res = {k: np.concatenate([v[keep], res2[k]]) for k, v in res.items()}
+                ray_pix = np.concatenate([ray_pix[keep], pix2])
+                area = np.concatenate([area[keep], area2])
+        # rays grouped by pixel, for pixel sums
+        order = np.argsort(ray_pix, kind="stable")
+        res = {k: v[order] for k, v in res.items()}
+        area = area[order]
+        starts = np.searchsorted(ray_pix[order], np.arange(npix))
 
         tau_max = float(res["tau_es"].max()) if res else 0.0
         if tau_max > 0.3:
             warnings.warn(f"{self.name}: electron-scattering optical depth along some rays is "
                           f"{tau_max:.2g}; the single-scattering, optically thin treatment "
                           "is inaccurate above ~0.3", stacklevel=3)
-        npix = scene.grid.n
-        ssq = ss * ss
 
         def pix(v):
-            return v.reshape(npix, ssq, *v.shape[1:]).sum(axis=1)
+            return np.add.reduceat(v, starts, axis=0)
 
         layers = []
         multi = len(groups) > 1
@@ -681,9 +721,88 @@ class System3D:
                  "NH": np.array([self.nh_ism + col]), "NE": np.array([col_e]),
                  "DELAY": np.array([-float(lp.pos @ n_np) / C_CM_S])}, driver=lp.driver))
         self._last = dict(lamps=info, cm_per_uas=float(cm_per_uas), extent_cm=float(S),
-                          tau_es_max=tau_max,
+                          tau_es_max=tau_max, refined=refined,
                           groups=[dict(name=g["name"], nph=g["nph"], pos=g["pos"]) for g in groups])
         return layers
+
+
+def _locate(grid, x, y):
+    """Index of the pixel of ``grid`` containing each point (x, y) (uas), or -1."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    if isinstance(grid, RegularGrid):
+        ix = np.floor(grid.nx / 2 - (x - grid.x0) / grid.scale).astype(np.int64)
+        iy = np.floor((y - grid.y0) / grid.scale + grid.ny / 2).astype(np.int64)
+        ok = (ix >= 0) & (ix < grid.nx) & (iy >= 0) & (iy < grid.ny)
+        return np.where(ok, iy * grid.nx + ix, -1)
+    if isinstance(grid, QuadtreeGrid):
+        out = np.full(x.shape, -1, np.int64)
+        u = (x - (grid.x0 - grid.root_size / 2)) / grid.root_size  # 0..1 over the root
+        v = (y - (grid.y0 - grid.root_size / 2)) / grid.root_size
+        for lev in np.unique(decode_uniq(grid.uniq)[0]):
+            ix, iy = np.floor(u * 2**lev).astype(np.int64), np.floor(v * 2**lev).astype(np.int64)
+            ok = (ix >= 0) & (ix < 2**lev) & (iy >= 0) & (iy < 2**lev)
+            q = encode_uniq(lev, np.where(ok, ix, 0), np.where(ok, iy, 0))
+            k = np.minimum(np.searchsorted(grid.uniq, q), grid.n - 1)
+            hit = ok & (grid.uniq[k] == q)
+            out[hit] = k[hit]
+        return out
+    raise TypeError(f"no neighbour lookup for {type(grid).__name__}")
+
+
+def _neighbours(grid):
+    """(left, right) and (below, above) neighbours of every pixel, as two (n, 2) index
+    arrays (-1 at the edge): the pixels just beyond the midpoints of its sides."""
+    x, y = grid.centres()
+    size = grid.sizes()
+    h = 0.5 * size + 0.25 * size.min()
+    return (np.stack([_locate(grid, x - h, y), _locate(grid, x + h, y)], 1),
+            np.stack([_locate(grid, x, y - h), _locate(grid, x, y + h)], 1))
+
+
+def _needs_refinement(res, grid, ss, tol, dg):
+    """Pixels whose first-pass rays (ss x ss each, pixel by pixel) suggest that more rays
+    would change them: for any emitter (each volume's scattering and emission, each body's
+    surface), the brightness varies within the pixel, or bends between its neighbours, by
+    more than ``tol`` of the pixel's (or, for faint pixels, the emitter's mean) brightness,
+    or its Doppler factor changes by more than ``dg`` within the pixel or to a neighbour.
+    Edges (limbs, occulting bodies, shadows) show up as such bends in what they bound."""
+    n, k = grid.n, ss * ss
+    flag = np.zeros(n, bool)
+    axes = _neighbours(grid)
+    which = res.get("which")
+    emitters = []
+    for key, acc in res.items():
+        if key in ("tau_es", "which"):
+            continue
+        a = acc.sum(axis=1) if acc.ndim == 3 else acc  # summed over column bins
+        if acc.ndim == 2 and which is not None:  # a surface quantity: split by body
+            emitters += [np.where((which == ib)[:, None], a, 0.0)
+                         for ib in np.unique(which) if ib >= 0]
+        else:
+            emitters.append(a)
+    for a in emitters:
+        w, wg = a[:, 0].reshape(n, k), a[:, 1].reshape(n, k)  # per ray
+        bright = w.mean(1)
+        if not np.any(bright > 0):
+            continue
+        floor = bright[bright > 0].mean()
+        scale = np.maximum(bright, floor)
+        gp = np.where(bright > 0, wg.sum(1) / np.where(bright > 0, w.sum(1), 1.0), np.nan)
+        if k > 1:
+            flag |= np.abs(w - bright[:, None]).max(1) > tol * scale
+            g = np.where(w > 0, wg / np.where(w > 0, w, 1.0), gp[:, None])
+            flag |= np.nan_to_num(np.abs(g - gp[:, None]).max(1)) > dg
+        lit = bright >= tol * floor
+        for nbr in axes:
+            lo, hi = nbr[:, 0], nbr[:, 1]
+            both = (lo >= 0) & (hi >= 0)
+            bend = np.abs(bright - 0.5 * (bright[np.maximum(lo, 0)] + bright[np.maximum(hi, 0)]))
+            flag |= both & (bend > tol * scale)
+            for q in (lo, hi):
+                gq = gp[np.maximum(q, 0)]
+                with np.errstate(invalid="ignore"):
+                    flag |= (q >= 0) & lit & (np.abs(gp - gq) > dg)
+    return flag
 
 
 def _discretise(v, em, any_inside, rng, n_cand=20000, max_cand=2_560_000, min_hits=4000):

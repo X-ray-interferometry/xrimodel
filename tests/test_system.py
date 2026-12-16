@@ -276,3 +276,46 @@ def test_renders_reuse_the_compiled_tracer():
             assert np.array_equal(a.maps[k], b.maps[k]), (a.name, k)
     assert system._LITERAL_PARAMS  # exponents stay literals
 
+
+def _spot_star(grid, inclination=20.0, omega=2e-3, **kw):
+    i0 = 1e10
+    star = Sphere(name="star", radius=1.0, reflection=None, rotation={"omega": omega},
+                  emission={"spectrum": LAMP, "spots": [{"lat": 90, "lon": 0, "radius": 30,
+                                                         "intensity": i0}]})
+    sysm = System3D(name="s", length_unit="Rsun", bodies=[star], inclination=inclination, **kw)
+    m = _render(sysm, grid)
+    return m.layer("s_star_emit"), sysm._last["refined"], i0
+
+
+@pytest.mark.parametrize("quadtree", [False, True])
+def test_adaptive_supersampling_traces_more_rays_only_where_flagged(quadtree):
+    """Refined pixels are exactly those of a uniform render at supersample_max, the
+    others those of one at supersample; a spot's edges get refined, its flat middle and
+    the empty sky do not."""
+    half = 1.1 * UAS_PER_RSUN
+    grid = (xm.QuadtreeGrid.refine(2 * half, lambda x, y, s: np.hypot(x, y) < half, max_level=5,
+                                   min_level=4) if quadtree
+            else xm.RegularGrid(nx=24, ny=24, scale=2 * half / 24))
+    ada, refined, _ = _spot_star(grid)  # the default: 1, then 4 x 4 where needed
+    lo, _, _ = _spot_star(grid, supersample=1, supersample_max=None)
+    hi, _, _ = _spot_star(grid, supersample=4)
+    assert 0 < refined.sum() < 0.5 * grid.n
+    for k in ("NORM", "G", "SIGMA"):
+        assert np.array_equal(ada.maps[k][refined], hi.maps[k][refined]), k
+        assert np.array_equal(ada.maps[k][~refined], lo.maps[k][~refined]), k
+    x, y = grid.centres()
+    r = np.hypot(x, y) / UAS_PER_RSUN
+    assert not refined[r > 1.2].any()  # empty sky
+    assert refined[(lo.maps["NORM"] > 0) != (hi.maps["NORM"] > 0)].all()  # missed edges
+
+
+def test_adaptive_supersampling_flux():
+    """A polar spot facing the observer, flux I pi (R sin 30)^2 / D^2: adaptive refinement
+    to 6 x 6 rays gives the flux of 6 x 6 rays everywhere at a fraction of the rays."""
+    grid = xm.RegularGrid(nx=32, ny=32, scale=2.2 * UAS_PER_RSUN / 32)
+    expect = 1e10 * np.pi * (0.5 * RSUN_CM) ** 2 / (D_PC * PC_CM) ** 2
+    one, _, _ = _spot_star(grid, inclination=0.0, omega=0.0, supersample_max=None)
+    ada, refined, _ = _spot_star(grid, inclination=0.0, omega=0.0, supersample=1, supersample_max=6)
+    assert abs(one.mean_photon_flux() / expect - 1) > 0.01
+    assert ada.mean_photon_flux() == pytest.approx(expect, rel=1e-3)
+    assert 1 + refined.mean() * (36 - 1) < 4  # rays per pixel, against 36

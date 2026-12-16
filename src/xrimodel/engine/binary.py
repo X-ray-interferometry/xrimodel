@@ -114,7 +114,10 @@ class XRBinary:
     x: float = 0.0  # uas, sky offset of the compact object
     y: float = 0.0
     driver: str | None = None
-    supersample: int = 2
+    supersample: int = 1
+    supersample_max: int | None = 4  # see System3D: more rays where the image needs them
+    refine_tol: float = 0.05
+    refine_dg: float = 1e-4
     n_steps: int = 128  # coarse samples along each ray
     n_fine: int = 96  # wind samples on each side of the donor, clustered at its surface
     n_body: int = 96  # samples across the donor's bounding sphere when finding its surface
@@ -253,7 +256,8 @@ class XRBinary:
             extent=self.wind_extent * a if self.wind else None, n_coarse=self.n_steps,
             nh_bins=self.wind_nh_bins,
             absorb_illumination=self.absorb_illumination, column_grid=self.column_grid,
-            supersample=self.supersample, chunk=self.chunk)
+            supersample=self.supersample, supersample_max=self.supersample_max,
+            refine_tol=self.refine_tol, refine_dg=self.refine_dg, chunk=self.chunk)
 
     # ------------------------------------------------------------------ rendering
 
@@ -266,7 +270,7 @@ class XRBinary:
         lamp = sysm._last["lamps"]["corona"]
         self._last_frame = dict(f, cm_per_uas=sysm._last["cm_per_uas"], col_bh=lamp["column"],
                                 rg=self.rg_cm(), roche_lobe_rg=self.roche_lobe_rg(),
-                                blocked=lamp["blocked"],
+                                blocked=lamp["blocked"], refined=sysm._last["refined"],
                                 n_ph=4 * np.pi * d_cm**2 * corona.photon_flux(),
                                 l_x=4 * np.pi * d_cm**2 * corona.energy_flux())
         return layers
