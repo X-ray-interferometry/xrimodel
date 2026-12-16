@@ -169,14 +169,23 @@ ME_KEV = 510.99895
 def sigma_kn(e_kev) -> np.ndarray:
     """Klein-Nishina total cross-section per electron (cm^2): electron scattering out of
     the line of sight, applied with a SpecMap's electron column ``NE``."""
-    x = np.asarray(e_kev, float) / ME_KEV
-    x = np.maximum(x, 1e-6)
-    small = x < 1e-3
-    a = (1 + x) / x**3 * (2 * x * (1 + x) / (1 + 2 * x) - np.log1p(2 * x))
-    b = np.log1p(2 * x) / (2 * x) - (1 + 3 * x) / (1 + 2 * x) ** 2
-    full = 0.75 * (a + b)
-    series = 1 - 2 * x + 5.2 * x**2
-    return SIGMA_T * np.where(small, series, full)
+    e = np.asarray(e_kev, float)
+    x = np.maximum(e.ravel() / ME_KEV, 1e-6)
+    # below x = 0.05 (~25 keV) the series is accurate to 3e-7 and avoids the exact form's
+    # cancellation; the exact form is evaluated only where it is needed
+    out = np.polynomial.polynomial.polyval(x, _KN_SERIES)
+    big = x >= 0.05
+    if big.any():
+        xb = x[big]
+        lg = np.log1p(2 * xb)
+        a = (1 + xb) / xb**3 * (2 * xb * (1 + xb) / (1 + 2 * xb) - lg)
+        b = lg / (2 * xb) - (1 + 3 * xb) / (1 + 2 * xb) ** 2
+        out[big] = 0.75 * (a + b)
+    return SIGMA_T * out.reshape(e.shape)
+
+
+# Taylor coefficients of sigma_KN / sigma_T in x = E / m_e c^2
+_KN_SERIES = np.array([1.0, -2.0, 26 / 5, -133 / 10, 1144 / 35, -544 / 7, 3784 / 21])
 
 
 ABS_MODELS = {"powerlaw-approx": sigma_photoabs}
