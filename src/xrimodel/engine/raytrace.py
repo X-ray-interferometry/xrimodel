@@ -33,6 +33,29 @@ from ..units import C_CM_S
 jax.config.update("jax_enable_x64", True)
 
 
+def enable_compilation_cache(path=None, min_compile_time=0.0):
+    """Keep JAX's compiled programs on disk, so a new process skips compilation.
+
+    ``render`` compiles its ray tracer (~1-2 s) for every scene; with this cache a later
+    process rendering the same scene reads the compiled program back. ``path`` defaults to
+    ``$XDG_CACHE_HOME/xrimodel/jax`` (``~/.cache/xrimodel/jax``). This sets JAX's
+    process-wide options, so it also caches the caller's own JAX programs; compilations
+    shorter than ``min_compile_time`` seconds are not stored (by default all are: the many
+    small ones add ~1 s to a fresh process's first render). Returns the cache directory.
+    """
+    import os
+    from pathlib import Path
+
+    if path is None:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        path = Path(base) / "xrimodel" / "jax"
+    path = Path(path).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", str(path))
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", float(min_compile_time))
+    return path
+
+
 def doppler(v, n):
     """Special-relativistic Doppler factor g = E_obs / E_emit for velocity v (cm/s)."""
     beta = v / C_CM_S

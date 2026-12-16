@@ -50,3 +50,22 @@ def test_gaussian_blob_normalised_image():
     w = blob.image / blob.image.sum()
     assert (w * x).sum() == pytest.approx(20.0, abs=0.05)
     assert np.sqrt((w * (y - (w * y).sum()) ** 2).sum()) == pytest.approx(10.0, rel=0.03)
+
+
+def test_enable_compilation_cache(tmp_path, monkeypatch):
+    import jax
+
+    from xrimodel.engine import enable_compilation_cache
+
+    old = (jax.config.jax_compilation_cache_dir,
+           jax.config.jax_persistent_cache_min_compile_time_secs)
+    try:
+        assert enable_compilation_cache(tmp_path / "c") == tmp_path / "c"
+        assert jax.config.jax_compilation_cache_dir == str(tmp_path / "c")
+        assert jax.config.jax_persistent_cache_min_compile_time_secs == 0.0
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+        assert enable_compilation_cache() == tmp_path / "xdg" / "xrimodel" / "jax"
+        assert (tmp_path / "xdg" / "xrimodel" / "jax").is_dir()
+    finally:
+        jax.config.update("jax_compilation_cache_dir", old[0])
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", old[1])

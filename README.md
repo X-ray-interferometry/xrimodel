@@ -128,6 +128,11 @@ compact object: use a `QuadtreeGrid` refined towards it for accurate disc fluxes
 `examples/cygx1.py` rebuilds Cyg X-1 (Miller-Jones et al. 2021 system parameters) at
 three orbital phases in a few minutes.
 
+The first `render` of a scene compiles its ray tracer (~1-2 s).
+`xrimodel.engine.enable_compilation_cache()` keeps compiled programs on disk
+(`~/.cache/xrimodel/jax` by default), so a new process rendering the same scene skips
+compiling.
+
 ## Notebooks
 
 `notebooks/` holds executed examples: the format, the sampler and an active star simulated end to

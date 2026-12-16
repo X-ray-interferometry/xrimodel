@@ -19,6 +19,7 @@ from .primitives import (
                          Sphere,
                          Torus,
 )
+from .raytrace import enable_compilation_cache
 from .scene import Scene
 from .spec import build_spectrum
 from .system import System3D
@@ -29,4 +30,4 @@ COMPONENTS[System3D.kind] = System3D
 __all__ = ["COMPONENTS", "PRIMITIVES", "BetaWind", "BiCone", "CustomBody", "CustomVolume",
            "FlaredDisc", "GasTorus", "GaussianBlob", "Jet", "KeplerOrbit", "Lamp", "Loop", "PointSource", "RocheLobe",
            "Scene", "Shell", "Sphere", "System3D", "ThinDisc", "Torus", "XRBinary",
-           "build_spectrum"]
+           "build_spectrum", "enable_compilation_cache"]
