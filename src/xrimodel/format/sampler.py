@@ -32,7 +32,8 @@ from .spectra import cross_section, sigma_kn
 
 @dataclass
 class Photons:
-    """Sampled photons, sorted by arrival time. Offsets in uas, energies in keV."""
+    """Sampled photons: in no particular order unless sampled with ``sort=True`` (then by
+    arrival time). Offsets in uas, energies in keV."""
 
     time: np.ndarray
     x: np.ndarray
@@ -182,13 +183,17 @@ def _thin_times(n, t0, t1, driver, delay, dmax, rng):
 
 
 def sample_photons(model: Model, t0: float, t1: float, area: float, rng=None,
-                   layers=None) -> Photons:
+                   layers=None, sort: bool = False) -> Photons:
     """Sample photons arriving in [t0, t1] (s) on a collecting area (cm^2).
 
     ``area`` is a number or an :class:`EffectiveArea` (an energy-dependent area, e.g. a
     total ARF): with one, only the photons it collects are drawn. ``rng`` is a numpy
     Generator or a seed. ``layers`` optionally restricts sampling to
     the named layers. Detector and mirror responses are applied by the simulator.
+    Photons come layer by layer, in no particular order within each; ``sort=True``
+    orders them by arrival time, an O(n log n) sort that dominates the cost of large
+    samples, so ask for it only when the order matters (histograms, light curves, images
+    and the XRISALIS detector stage do not need it).
     """
     rng = np.random.default_rng(rng)
     area = _as_area(area)
@@ -212,7 +217,11 @@ def sample_photons(model: Model, t0: float, t1: float, area: float, rng=None,
         out["layer"].append(np.full(res[0].size, li, dtype=np.int32))
 
     cat = {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in out.items()}
-    order = np.argsort(cat["time"], kind="stable")
+    if not sort:
+        return Photons(cat["time"], cat["x"], cat["y"], cat["energy"],
+                       cat["layer"].astype(np.int32), names, model.ra, model.dec)
+    # unstable sort: arrival times are continuous, and it is ~1.6x faster on large lists
+    order = np.argsort(cat["time"])
     return Photons(cat["time"][order], cat["x"][order], cat["y"][order], cat["energy"][order],
                    cat["layer"][order].astype(np.int32), names, model.ra, model.dec)
 

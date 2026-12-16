@@ -18,7 +18,7 @@ def test_point_source_counts_and_energies():
     e = xm.energy_grid(1.0, 10.0, 0.01)
     m = xm.Model(ra=0.0, dec=0.0)
     m.add(xm.SeparableLayer("pt", xm.powerlaw(e, 2.0, norm=1.0), x=5.0, y=-2.0))
-    ph = xm.sample_photons(m, 0.0, 100.0, area=10.0, rng=0)
+    ph = xm.sample_photons(m, 0.0, 100.0, area=10.0, rng=0, sort=True)
     expected = 0.9 * 10 * 100  # photons/s/cm^2 * cm^2 * s
     assert abs(len(ph) - expected) < 5 * np.sqrt(expected)
     assert np.all(ph.x == 5.0) and np.all(ph.y == -2.0)
@@ -268,3 +268,15 @@ def test_effective_area_matches_thinning_on_peak_area():
         tb, _ = np.histogram(ref.time[ref.layer == li], np.linspace(0, 600, 7))
         assert np.all(np.abs(ta - tb) < 5 * np.sqrt(ta + tb + 1)), (name, ta, tb)
     assert np.all(arf(direct.energy) > 0)  # nothing drawn where the area is zero
+
+
+def test_sort_flag():
+    m = xm.Model(ra=0.0, dec=0.0)
+    e = xm.energy_grid(1.0, 10.0, 0.1)
+    m.add(xm.SeparableLayer("a", xm.powerlaw(e, 2.0, 5.0)))
+    m.add(xm.SeparableLayer("b", xm.powerlaw(e, 1.0, 5.0)))
+    s = xm.sample_photons(m, 0.0, 100.0, area=10.0, rng=1, sort=True)
+    u = xm.sample_photons(m, 0.0, 100.0, area=10.0, rng=1)  # default: unsorted
+    assert np.all(np.diff(s.time) >= 0) and not np.all(np.diff(u.time) >= 0)
+    order = np.argsort(u.time)
+    assert np.array_equal(u.time[order], s.time) and np.array_equal(u.layer[order], s.layer)

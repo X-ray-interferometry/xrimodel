@@ -59,8 +59,9 @@ image = photons.to_xrisalis_image()   # for the current XRISALIS API
 `examples/quickstart.py` runs this and plots the disc's G map, the photon spectrum and the
 light curves (the line lags the corona).
 
-`area` may also be an `xm.EffectiveArea` (e.g. a total ARF), so that only the photons it
-collects are drawn.
+Photons come in no particular order; `sample_photons(..., sort=True)` orders them by arrival
+time, which costs a sort of the whole list. `area` may also be an `xm.EffectiveArea` (e.g. a
+total ARF), so that only the photons it collects are drawn.
 
 ## 3-D scenes
 
