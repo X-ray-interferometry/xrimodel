@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 import numpy as np
 import pytest
 
@@ -145,7 +147,7 @@ def test_direct_sampling_follows_delayed_driver():
         tb = np.linspace(50.0, 350.0, 31)
         got, _ = np.histogram(ph.time[sel], tb)
         want = np.array([10.0 * norm * _expected_counts(lc, a - d, b - d, 2001)
-                         for a, b in zip(tb[:-1], tb[1:])])
+                         for a, b in pairwise(tb)])
         assert np.all(np.abs(got - want) < 5 * np.sqrt(want) + 3)
     # the driver is zero on [150, 300]: no emission from the undelayed pixel there
     t0 = ph.time[np.abs(ph.x - xc[0]) < 0.5]
@@ -182,7 +184,7 @@ def test_direct_sampling_absorbed_spectrum(abs_model, monkeypatch):
     dens = np.interp(eo / g, tmpl.centres, tmpl.normalised().values) / g \
         * np.exp(-nh * sig(eo) - ne * spectra.sigma_kn(eo))
     got, _ = np.histogram(ph.energy, bands)
-    for (a, b), n in zip(zip(bands[:-1], bands[1:]), got):
+    for (a, b), n in zip(pairwise(bands), got):
         s = (eo >= a) & (eo < b)
         want = flux * dur * np.trapezoid(dens[s], eo[s])
         assert abs(n - want) < 5 * np.sqrt(want) + 0.01 * want, (a, b, n, want)

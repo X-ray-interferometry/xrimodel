@@ -28,11 +28,12 @@ from .spectra import (
 
 __all__ = [
     "Constant",
+    "EffectiveArea",
     "LightCurve",
     "Model",
     "PSDDriver",
     "PhotonLayer",
-    "EffectiveArea", "Photons",
+    "Photons",
     "QuadtreeGrid",
     "RegularGrid",
     "SeparableLayer",

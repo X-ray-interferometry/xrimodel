@@ -37,7 +37,7 @@ class Driver:
         """An upper bound of the driver on [t0, t1], for Poisson thinning."""
         raise NotImplementedError  # pragma: no cover
 
-    def table(self, t0: float, t1: float):
+    def table(self, t0: float, t1: float) -> tuple[np.ndarray, np.ndarray] | None:
         """Nodes (t, D) on which the driver is exactly piecewise linear over [t0, t1], with
         t[0] = t0 and t[-1] = t1, or None. With a table the sampler draws arrival times
         from the driver's integral; without one it falls back to Poisson thinning."""
