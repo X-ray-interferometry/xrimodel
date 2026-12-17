@@ -303,11 +303,15 @@ class RocheLobe(_Body):
     kind: ClassVar[str] = "roche"
 
     def potential(self, L):
-        """(phi(u), level, t_l1, axis, d, a): phi of positions in units of a about the CM."""
-        c, comp = np.asarray(self.centre, float) * L, np.asarray(self.companion, float) * L
+        """(phi(u), level, t_l1, axis, d, a, cm): phi of positions in units of a about the
+        CM. L1 and the level are found in numpy (as plain numbers: eager JAX calls cost
+        ~10 ms each); phi itself is a JAX function holding ``q`` as given."""
+        Lf, qf = float(L), float(self.q)
+        c, comp = np.asarray(self.centre, float) * Lf, np.asarray(self.companion, float) * Lf
         a = float(np.linalg.norm(comp - c))
         q = self.q
-        cm = c + (comp - c) * q / (1 + q) if self.cm is None else np.asarray(self.cm, float) * L
+        cm = c + (comp - c) * qf / (1 + qf) if self.cm is None \
+            else np.asarray(self.cm, float) * Lf
         d, b = (c - cm) / a, (comp - cm) / a
 
         def phi(u):
@@ -315,30 +319,47 @@ class RocheLobe(_Body):
             r2 = jnp.linalg.norm(u - b, axis=-1)
             return -1.0 / r1 - q / r2 - 0.5 * (1 + q) * (u[..., 0] ** 2 + u[..., 1] ** 2)
 
+        def phi_np(u):
+            r1 = np.linalg.norm(u - d, axis=-1)
+            r2 = np.linalg.norm(u - b, axis=-1)
+            return -1.0 / r1 - qf / r2 - 0.5 * (1 + qf) * (u[..., 0] ** 2 + u[..., 1] ** 2)
+
         axis = (b - d) / np.linalg.norm(b - d)
-        dphi = jax.grad(lambda t: phi(d + t * axis))
+
+        def dphi(t):  # d phi(d + t axis) / dt
+            u = d + t * axis
+            w1, w2 = u - d, u - b
+            grad = (w1 / np.linalg.norm(w1) ** 3 + qf * w2 / np.linalg.norm(w2) ** 3
+                    - (1 + qf) * np.array([u[0], u[1], 0.0]))
+            return float(grad @ axis)
+
         lo, hi = 1e-3, 1.0 - 1e-3
         for _ in range(60):
             mid = 0.5 * (lo + hi)
-            lo, hi = (mid, hi) if float(dphi(mid)) > 0 else (lo, mid)
+            lo, hi = (mid, hi) if dphi(mid) > 0 else (lo, mid)
         t_l1 = 0.5 * (lo + hi)
-        phi_l1 = float(phi(d + t_l1 * axis))
+        phi_l1 = float(phi_np(d + t_l1 * axis))
 
-        r_target = self.r_eq * L / a
+        r_target = float(self.r_eq) * Lf / a
         g = np.linspace(-t_l1, t_l1, 72)
         X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
         pts = d + np.stack([X, Y, Z], axis=-1).reshape(-1, 3)
-        ph = np.asarray(phi(jnp.asarray(pts)))
+        ph = phi_np(pts)
         # the lobe: towards the companion up to L1, and within the L1 distance of the
         # star's centre (far from the system the centrifugal term makes phi small again)
         lobe = ((pts - d) @ axis < t_l1) & (np.linalg.norm(pts - d, axis=-1) < t_l1)
         cell = (g[1] - g[0]) ** 3
-        if (4 / 3) * np.pi * r_target**3 >= np.sum((ph < phi_l1) & lobe) * cell:
+        ph_lobe = np.sort(ph[lobe])  # cells with phi below a level: a binary search
+
+        def volume(level):
+            return np.searchsorted(ph_lobe, level, side="left") * cell
+
+        if (4 / 3) * np.pi * r_target**3 >= volume(phi_l1):
             raise ValueError(f"{self.name}: r_eq overfills the Roche lobe")
         lo, hi = 1.01 * float(np.min(ph)), phi_l1
         for _ in range(50):
             mid = 0.5 * (lo + hi)
-            r_e = (3 * np.sum((ph < mid) & lobe) * cell / (4 * np.pi)) ** (1 / 3)
+            r_e = (3 * volume(mid) / (4 * np.pi)) ** (1 / 3)
             lo, hi = (mid, hi) if r_e < r_target else (lo, mid)
         return phi, 0.5 * (lo + hi), t_l1, axis, d, a, cm
 
