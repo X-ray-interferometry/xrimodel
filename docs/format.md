@@ -76,7 +76,16 @@ Regular grid: a 3-D image (plane, y, x) with a TAN WCS on axes 1-2 and `PLANEn` 
 Adaptive grid: a BINTABLE with `NUNIQ` and one column per plane. Header: `NTEMPL`, `TEMPLk`,
 `ABSMODEL` (`powerlaw-approx` or `tbabs`).
 
-A photon from pixel p: arrival time t with rate NORM_p x area x D(t - DELAY_p); E_rest drawn
+Optional per-pixel delay distribution (`SDLY_<layer>`, named by the SPECMAP header keyword
+`DELAYQ`): the delays below which k/K of each pixel's flux arrives, k = 0..K (`NSEGMENT` = K),
+stored minus `DELAY`, with the flux spread evenly in delay between neighbouring values (K
+equal-flux segments). Regular grid: a losslessly tile-compressed (GZIP_2, unquantised) float32
+image (K+1, y, x); adaptive grid: a BINTABLE with a vector column `DELAYQ` in the order of the
+SPECMAP rows. Without it a pixel's light has the single delay `DELAY`; with it, `DELAY` is
+the flux-weighted mean delay and sampling uses the distribution.
+
+A photon from pixel p: arrival time t with rate NORM_p x area x D(t - DELAY_p) (or D
+averaged over the pixel's delay distribution); E_rest drawn
 from template TIDX_p; E = G_p E_rest (1 + SIGMA_p N(0,1)); kept with probability
 exp(-NH_p sigma(E) - NE_p sigma_KN(E)). `NH` counts only gas that absorbs (neutral or
 weakly ionised), `NE` all electrons in front, so Compton-thick and ionised columns lose

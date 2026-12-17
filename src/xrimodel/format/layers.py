@@ -8,7 +8,8 @@ SeparableLayer     image x spectrum x driver (plain SIMPUT 1.1). No image = poin
 SpecMapLayer       rest-frame templates + per-pixel maps NORM, G, DELAY, SIGMA, NH,
                    TIDX. Observed photon: E = G * E_rest (E_rest from template TIDX),
                    Gaussian broadening with fractional width SIGMA, survival
-                   exp(-NH sigma(E)), arrival t = t_emit + DELAY.
+                   exp(-NH sigma(E)), arrival t = t_emit + DELAY, or a delay drawn
+                   from the pixel's ``delay_quantiles`` (see :mod:`.delays`).
 SpecCubeLayer      dense flux density per pixel and energy bin.
 PhotonLayer        pre-sampled photons (time, offset, energy) collected over a given
                    area and exposure.
@@ -63,6 +64,7 @@ class SpecMapLayer:
     maps: dict[str, np.ndarray]  # plane name -> flat array over grid leaves
     driver: str | None = None
     abs_model: str = "powerlaw-approx"
+    delay_quantiles: np.ndarray | None = None  # (npix, K+1): per-pixel delay distribution
 
     kind = "specmap"
 
@@ -86,6 +88,20 @@ class SpecMapLayer:
         if np.any((tidx < 0) | (tidx >= len(self.templates)) | (tidx != np.round(tidx))):
             raise ValueError("TIDX must index the template list")
         self.maps = full
+        if self.delay_quantiles is not None:
+            q = np.asarray(self.delay_quantiles, float)
+            if q.ndim != 2 or q.shape[0] != self.grid.n or q.shape[1] < 2:
+                raise ValueError(f"delay_quantiles must be ({self.grid.n}, K+1), K >= 1")
+            if np.any(np.diff(q, axis=1) < 0):
+                raise ValueError("delay_quantiles must not decrease along each row")
+            self.delay_quantiles = q
+
+    def delay_range(self) -> tuple[np.ndarray, np.ndarray]:
+        """Earliest and latest delay of each pixel's light."""
+        q = self.delay_quantiles
+        if q is None:
+            return self.maps["DELAY"], self.maps["DELAY"]
+        return q[:, 0], q[:, -1]
 
     def mean_photon_flux(self) -> float:
         """Unabsorbed photon flux (absorption is applied when sampling)."""

@@ -31,8 +31,9 @@ pip install xspectrampoline      # optional: XSPEC models and tbabs absorption (
 | `PhotonLayer` | pre-sampled photons | Monte Carlo codes, real data |
 
 Any layer can follow a named **driver**: a `LightCurve` (time or periodic phase) or a
-`PSDDriver` (power spectrum + seed). SpecMap layers add a per-pixel `DELAY`, so reprocessed
-emission follows its driver with light-travel delays. Grids are `RegularGrid` or adaptive
+`PSDDriver` (power spectrum + seed). SpecMap layers add a per-pixel `DELAY`, or a whole
+per-pixel delay distribution (`delay_quantiles`, which `System3D` fills for gas), so
+reprocessed emission follows its driver with light-travel delays. Grids are `RegularGrid` or adaptive
 `QuadtreeGrid`.
 
 ## Example

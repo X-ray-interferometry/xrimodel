@@ -68,6 +68,9 @@ def _model_all_layers(grid):
     maps = {"NORM": img * 1e-4, "G": 0.8 + 0.4 * rng.random(grid.n), "DELAY": 10 * rng.random(grid.n),
             "NH": 1e22 * rng.random(grid.n), "SIGMA": 0.01 * np.ones(grid.n)}
     m.add(xm.SpecMapLayer("smap", grid, [xm.gaussian_line(e, 6.4, 0.02)], maps, driver="flicker"))
+    dq = 1e5 + np.sort(rng.random((grid.n, 5)) * 30.0, axis=1)  # far from 0: offsets kept
+    m.add(xm.SpecMapLayer("smapq", grid, [xm.gaussian_line(e, 6.4, 0.02)],
+                          dict(maps, DELAY=dq.mean(1)), delay_quantiles=dq))
     cube = rng.random((e.size - 1, grid.n)) * 1e-5
     cube[:, :3] = 0.0
     m.add(xm.SpecCubeLayer("cube", grid, e, cube))
@@ -98,6 +101,9 @@ def test_roundtrip_all_layer_types(tmp_path, grid):
     sm, sm0 = r.layer("smap"), m.layer("smap")
     for p in ("G", "DELAY", "NH"):
         assert np.allclose(sm.maps[p], sm0.maps[p], rtol=1e-6)
+    assert sm.delay_quantiles is None
+    q, q0 = r.layer("smapq").delay_quantiles, m.layer("smapq").delay_quantiles
+    assert q.shape == q0.shape and np.max(np.abs(q - q0)) < 0.02  # float32 DELAY at 1e5 s
     cb, cb0 = r.layer("cube"), m.layer("cube")
     nz = cb0.cube > 0
     assert np.all(cb.cube[~nz] == 0)

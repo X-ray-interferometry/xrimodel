@@ -3,7 +3,8 @@
 Each layer is an inhomogeneous Poisson process. Pixel p of a layer has rate
 ``R_p * D(t - tau_p)``: its mean photon flux R_p times the collecting area, modulated
 by the layer's driver D, delayed by the pixel's light-travel delay tau_p (0 unless a
-SpecMap layer has a DELAY map).
+SpecMap layer has a DELAY map), or averaged over the pixel's delay distribution when the
+layer has ``delay_quantiles``.
 
 Drivers that are piecewise linear (constant, tabulated and PSD light curves, periodic ones
 without a period derivative) are sampled directly: pixel p receives a Poisson number of
@@ -13,7 +14,12 @@ bin) cells whose means include a bound on the transmission through the pixel's c
 so only a small fraction of photons is then rejected by absorption (the exact
 transmission at its energy over the bound). Other drivers fall back to Lewis-Shedler
 thinning: candidates at the constant rate R_p * max(D), kept with probability
-D(t - tau_p) / max(D). Both are exact and need no time x space cube.
+D(t - tau_p) / max(D). Both are exact and need no time x space cube. With a delay
+distribution, the direct sampler picks one of the pixel's equal-flux delay segments
+[a, b], an emission time s from D over [t0 - b, t1 - a], and keeps it with probability
+L(s) / min(b - a, t1 - t0), L(s) the length of the delays in the segment that bring s
+into [t0, t1] (at worst half are kept, when b - a = t1 - t0); its delay is then uniform
+over those. Thinning draws each candidate's delay from the distribution.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..units import UAS_PER_RAD
+from .delays import delay_cdf, draw_delays
 from .drivers import Constant
 from .grid import offsets_to_radec
 from .layers import Model, PhotonLayer, SeparableLayer, SpecCubeLayer, SpecMapLayer
@@ -237,8 +244,8 @@ def _sample_photon_layer(lay: PhotonLayer, t0, t1, area, rng):
 
 def _emission_window(lay, t0, t1):
     """Interval of emission times a layer needs for arrivals in [t0, t1]."""
-    delays = lay.maps["DELAY"] if isinstance(lay, SpecMapLayer) else np.zeros(1)
-    return t0 - max(float(delays.max()), 0.0), t1 - min(float(delays.min()), 0.0)
+    lo, hi = lay.delay_range() if isinstance(lay, SpecMapLayer) else (np.zeros(1),) * 2
+    return t0 - max(float(hi.max()), 0.0), t1 - min(float(lo.min()), 0.0)
 
 
 def _prepare_drivers(model, active, t0, t1):
@@ -321,7 +328,9 @@ def _draw(lay, driver, dmax, n, t0, t1, rng):
         m_ = lay.maps
         norm = m_["NORM"]
         p = rng.choice(lay.grid.n, size=n, p=norm / norm.sum())
-        t, keep = _thin_times(n, t0, t1, driver, m_["DELAY"][p], dmax, rng)
+        q = lay.delay_quantiles
+        delay = m_["DELAY"][p] if q is None else draw_delays(q[p], rng)
+        t, keep = _thin_times(n, t0, t1, driver, delay, dmax, rng)
         p, t = p[keep], t[keep]
         # rest-frame energies per template
         e_rest = np.empty(p.size)
@@ -477,15 +486,56 @@ def _sample_direct(lay, cum, t0, t1, area, rng):
 _CELL_BLOCK = 4_000_000  # (pixel, energy bin) cells per block
 
 
+class _DelayedTimes:
+    """Arrival times in [t0, t1] for photons of the active pixels of a SpecMap layer, and
+    the driver integral (or its bound) that sets each pixel's photon count."""
+
+    def __init__(self, lay, active, cum, t0, t1):
+        self.cum, self.t0, self.t1 = cum, t0, t1
+        q = lay.delay_quantiles
+        if q is None:
+            self.tau = lay.maps["DELAY"][active]
+            self.c_lo = cum.at(t0 - self.tau)
+            self.dc = cum.at(t1 - self.tau) - self.c_lo  # driver over each pixel's window
+            self.segments = False
+            return
+        q = q[active]
+        self.a, self.b = q[:, :-1], q[:, 1:]  # equal-flux delay segments
+        width = self.b - self.a
+        self.s_lo = cum.at(t0 - self.b)
+        self.s_dc = cum.at(t1 - self.a) - self.s_lo  # driver over each segment's window
+        self.lmax = np.minimum(width, t1 - t0)
+        jw = np.where(width > 0, self.lmax / np.where(width > 0, width, 1.0), 1.0) * self.s_dc
+        self.seg_cum = np.cumsum(jw, axis=1)
+        self.dc = self.seg_cum[:, -1] / self.a.shape[1]  # mean over the K segments
+        self.segments = True
+
+    def draw(self, pl, rng):
+        """Arrival times for photons of active pixels ``pl``, and which to keep (None:
+        all)."""
+        if not self.segments:
+            return _times(self.cum, self.c_lo[pl], self.dc[pl], rng, self.tau[pl]), None
+        m, k = pl.size, self.a.shape[1]
+        u = rng.random(m) * self.seg_cum[pl, -1]
+        j = np.zeros(m, int)
+        for i in range(k - 1):
+            j += self.seg_cum[pl, i] < u
+        a, b = self.a[pl, j], self.b[pl, j]
+        s = self.cum.inverse(self.s_lo[pl, j] + rng.random(m) * self.s_dc[pl, j])
+        lo = np.maximum(a, self.t0 - s)
+        span = np.clip(np.minimum(b, self.t1 - s) - lo, 0.0, None)
+        point = b <= a
+        keep = point | (rng.random(m) * self.lmax[pl, j] < span)
+        return s + np.where(point, a, lo + rng.random(m) * span), keep
+
+
 def _sample_specmap_direct(lay, cum, t0, t1, area, rng):
     m = lay.maps
     active = np.flatnonzero(m["NORM"] > 0)
     if active.size == 0:
         return None
-    tau = m["DELAY"][active]
-    c_lo = cum.at(t0 - tau)
-    dc = cum.at(t1 - tau) - c_lo  # driver integral over each pixel's window
-    rate = m["NORM"][active] * dc  # per unit area
+    times = _DelayedTimes(lay, active, cum, t0, t1)
+    rate = m["NORM"][active] * times.dc  # per unit area
     absorbed = bool(np.any(m["NH"][active] > 0) or np.any(m["NE"][active] > 0))
     env = _TransmissionBound(lay, active) if absorbed else None
     tidx = m["TIDX"][active].astype(int)
@@ -514,10 +564,12 @@ def _sample_specmap_direct(lay, cum, t0, t1, area, rng):
             for cells in _split_cells(counts, _CHUNK):
                 bi, ki = np.divmod(cells, bins.size)
                 pl = blk[bi]
+                t, kept = times.draw(pl, rng)
+                if kept is not None:
+                    bi, ki, pl, t = bi[kept], ki[kept], pl[kept], t[kept]
                 pix = active[pl]
                 kb = bins[ki]
-                t = _times(cum, c_lo[pl], dc[pl], rng, tau[pl])
-                e = (tmpl.edges[kb] + rng.random(cells.size) * tmpl.widths[kb]) * g[pix]
+                e = (tmpl.edges[kb] + rng.random(kb.size) * tmpl.widths[kb]) * g[pix]
                 s = sig[pix]
                 if np.any(s > 0):
                     e = np.abs(e * (1.0 + s * rng.standard_normal(e.size)))
@@ -550,7 +602,8 @@ def transfer_function(layer: SpecMapLayer, energy_edges, delay_edges, chunk=4096
     flux arriving in each energy bin with each delay. Convolving the driver light curve
     with psi along tau gives the layer's light curve in each energy band; this is the
     impulse response that spectral-timing codes such as nDspec turn into lags and cross
-    spectra. Broadening (SIGMA) is ignored, as in ``specmap_projection``.
+    spectra. A pixel's flux is spread over its delay distribution (``delay_quantiles``)
+    or put at its DELAY. Broadening (SIGMA) is ignored, as in ``specmap_projection``.
     """
     energy_edges = np.asarray(energy_edges, float)
     delay_edges = np.asarray(delay_edges, float)
@@ -558,8 +611,11 @@ def transfer_function(layer: SpecMapLayer, energy_edges, delay_edges, chunk=4096
     ec = 0.5 * (energy_edges[1:] + energy_edges[:-1])
     sigma = cross_section(layer.abs_model)(ec)
     s_es = sigma_kn(ec)
-    j = np.digitize(m["DELAY"], delay_edges) - 1
-    inside = (j >= 0) & (j < delay_edges.size - 1)
+    q = layer.delay_quantiles
+    if q is None:  # one delay per pixel: a zero-width segment
+        q = np.repeat(m["DELAY"][:, None], 2, axis=1)
+    lo, hi = layer.delay_range()
+    inside = (m["NORM"] > 0) & (hi >= delay_edges[0]) & (lo < delay_edges[-1])
     psi = np.zeros((energy_edges.size - 1, delay_edges.size - 1))
     tidx = m["TIDX"].astype(int)
     for k, tmpl in enumerate(layer.templates):
@@ -569,5 +625,5 @@ def transfer_function(layer: SpecMapLayer, energy_edges, delay_edges, chunk=4096
             cdf = tmpl.cdf_at(energy_edges[None, :] / m["G"][idx, None])
             binf = np.diff(cdf, axis=1) * m["NORM"][idx, None]
             binf *= np.exp(-m["NH"][idx, None] * sigma[None, :] - m["NE"][idx, None] * s_es[None, :])
-            np.add.at(psi.T, j[idx], binf)
+            psi += binf.T @ np.diff(delay_cdf(q[idx], delay_edges), axis=1)
     return psi

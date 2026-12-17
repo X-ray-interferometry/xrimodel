@@ -190,6 +190,57 @@ def test_direct_sampling_absorbed_spectrum(abs_model, monkeypatch):
         assert abs(n - want) < 5 * np.sqrt(want) + 0.01 * want, (a, b, n, want)
 
 
+
+@pytest.mark.parametrize("thinned", [False, True])
+@pytest.mark.parametrize("window", [(0.0, 150.0), (31.0, 34.0)])
+def test_delay_distribution_spreads_the_driver(thinned, window):
+    """A pixel with half its light delayed by 10-20 s and half by 20-60 s sees the
+    driver smeared by that distribution: arrival rate NORM * integral f(tau) D(t - tau)
+    dtau, for windows longer and shorter than the delay segments."""
+    t0, t1 = window
+    pulse = ([0.0, 0.5, 2.0, 2.5, 200.0], [0.0, 40.0, 40.0, 0.0, 0.0])
+    if thinned:  # a period derivative forces Lewis-Shedler thinning
+        lc = xm.LightCurve(np.array(pulse[0]) / 200.0, pulse[1], name="d", periodic=True,
+                           period=200.0, dperiod=(1e-12,))
+        assert lc.table(0.0, 100.0) is None
+    else:
+        lc = xm.LightCurve(*pulse, name="d")
+    grid = xm.RegularGrid(nx=1, ny=1, scale=1.0)
+    e = xm.energy_grid(1.0, 10.0, 0.1)
+    q = np.array([[10.0, 20.0, 60.0]])
+    m = xm.Model(ra=0.0, dec=0.0)
+    m.add_driver(lc)
+    m.add(xm.SpecMapLayer("p", grid, [xm.powerlaw(e, 2.0)], {"NORM": np.array([5.0]),
+                          "DELAY": np.array([27.5])}, driver="d", delay_quantiles=q))
+    ph = xm.sample_photons(m, t0, t1, area=10.0, rng=11)
+    tau = np.concatenate([np.linspace(10, 20, 2001), np.linspace(20, 60, 2001)])
+    f = np.concatenate([np.full(2001, 0.5 / 10), np.full(2001, 0.5 / 40)])
+
+    def rate(t):  # photons/s on 10 cm^2
+        return 10.0 * 5.0 * np.array([np.trapezoid(f[:2001] * lc(x - tau[:2001]), tau[:2001])
+                                      + np.trapezoid(f[2001:] * lc(x - tau[2001:]), tau[2001:])
+                                      for x in np.atleast_1d(t)])
+
+    tb = np.linspace(t0, t1, 16)
+    want = np.array([np.trapezoid(rate(np.linspace(a, b, 41)), np.linspace(a, b, 41))
+                     for a, b in pairwise(tb)])
+    got, _ = np.histogram(ph.time, tb)
+    assert abs(len(ph) - want.sum()) < 5 * np.sqrt(want.sum())
+    assert np.all(np.abs(got - want) < 5 * np.sqrt(want) + 3)
+    assert ph.time.min() >= t0 and ph.time.max() <= t1
+
+
+def test_transfer_function_spreads_delay_quantiles():
+    """Each of a pixel's equal-flux delay segments is spread evenly over its delays."""
+    grid = xm.RegularGrid(nx=2, ny=1, scale=1.0)
+    e = xm.energy_grid(1.0, 10.0, 0.1)
+    q = np.array([[0.0, 4.0, 4.0, 8.0], [3.0, 3.0, 3.0, 3.0]])  # spread; a single delay
+    lay = xm.SpecMapLayer("p", grid, [xm.powerlaw(e, 2.0)], {"NORM": np.array([3.0, 1.0])},
+                          delay_quantiles=q)
+    psi = xm.transfer_function(lay, np.array([1.0, 10.0]), np.arange(0.0, 9.0, 2.0))[0]
+    # pixel 0: 1/3 on [0, 4], 1/3 at 4, 1/3 on [4, 8]; pixel 1: all at 3
+    assert psi == pytest.approx([0.5, 0.5 + 1.0, 1.0 + 0.5, 0.5])
+
 def test_periodic_driver_with_period_derivative_uses_thinning():
     lc = xm.LightCurve([0.0, 0.5], [0.5, 1.5], name="pul", periodic=True, period=7.0,
                        dperiod=(1e-4,))

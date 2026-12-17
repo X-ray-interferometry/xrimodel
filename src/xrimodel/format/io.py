@@ -256,7 +256,7 @@ def write_model(model: Model, path, overwrite=False):
             row["LAYER"] = ext
 
         if isinstance(lay, SpecMapLayer):
-            hdus.append(_specmap_hdu(lay, model))
+            hdus.extend(_specmap_hdus(lay, model))
             row["LAYER"] = f"SMAP_{lay.name}"
             for k, t in enumerate(lay.templates):
                 spectra.append(Spectrum(t.edges, t.values, f"{lay.name}:T{k}"))
@@ -307,7 +307,7 @@ def write_model(model: Model, path, overwrite=False):
     fits.HDUList(out).writeto(path, overwrite=overwrite)
 
 
-def _specmap_hdu(lay: SpecMapLayer, model: Model):
+def _specmap_hdus(lay: SpecMapLayer, model: Model):
     ext = f"SMAP_{lay.name}"
     if isinstance(lay.grid, RegularGrid):
         data = np.stack([lay.grid.to_image(lay.maps[p]) for p in SPECMAP_PLANES]).astype(np.float32)
@@ -333,7 +333,25 @@ def _specmap_hdu(lay: SpecMapLayer, model: Model):
     h.header["NTEMPL"] = len(lay.templates)
     for k in range(len(lay.templates)):
         h.header[f"TEMPL{k}"] = f"{lay.name}:T{k}"
-    return h
+    if lay.delay_quantiles is None:
+        return [h]
+    # delay quantiles as offsets from DELAY, which keeps their precision in float32
+    dq = (lay.delay_quantiles - lay.maps["DELAY"][:, None]).astype(np.float32)
+    qext = f"SDLY_{lay.name}"
+    if isinstance(lay.grid, RegularGrid):
+        # tile-compressed without quantisation (lossless): most pixels of a layer are empty
+        hq = fits.CompImageHDU(np.stack([lay.grid.to_image(c) for c in dq.T]), name=qext,
+                               compression_type="GZIP_2", quantize_level=0.0)
+    else:
+        hq = fits.BinTableHDU.from_columns(
+            [fits.Column("DELAYQ", f"{dq.shape[1]}E", unit="s", array=dq)], name=qext)
+    hq.header["HDUCLAS1"] = "DELAYQ"
+    hq.header["NSEGMENT"] = dq.shape[1] - 1
+    hq.header["DELAYUNI"] = "s"
+    hq.header["COMMENT"] = ("delays below which k/NSEGMENT of each pixel's flux arrives, "
+                            "k = 0..NSEGMENT, minus DELAY")
+    h.header["DELAYQ"] = qext
+    return [h, hq]
 
 
 def _speccube_hdus(lay: SpecCubeLayer, model: Model):
@@ -490,7 +508,7 @@ def read_model(path) -> Model:
                 continue
 
             if kind == "specmap":
-                model.add(_read_specmap(hdul[layext], name, spectra, driver))
+                model.add(_read_specmap(hdul, layext, name, spectra, driver))
                 continue
             if kind == "speccube":
                 model.add(_read_speccube(hdul, layext, name, driver))
@@ -536,7 +554,8 @@ def read_model(path) -> Model:
     return model
 
 
-def _read_specmap(h, name, spectra, driver):
+def _read_specmap(hdul, ext, name, spectra, driver):
+    h = hdul[ext]
     hdr = h.header
     templates = [spectra[hdr[f"TEMPL{k}"]] for k in range(hdr["NTEMPL"])]
     planes, i = [], 1
@@ -550,8 +569,16 @@ def _read_specmap(h, name, spectra, driver):
         data = np.asarray(h.data, float)
         grid = RegularGrid.from_header(hdr, data.shape[1:])
         maps = {p: data[i].ravel() for i, p in enumerate(planes)}
+    dq = None
+    if "DELAYQ" in hdr:  # delay quantiles, stored as offsets from DELAY
+        hq = hdul[hdr["DELAYQ"]]
+        if isinstance(grid, QuadtreeGrid):
+            off = np.asarray(hq.data["DELAYQ"], float)
+        else:
+            off = np.asarray(hq.data, float).reshape(hq.data.shape[0], -1).T
+        dq = np.maximum.accumulate(maps["DELAY"][:, None] + off, axis=1)
     return SpecMapLayer(name, grid, templates, maps, driver=driver,
-                        abs_model=hdr.get("ABSMODEL", "powerlaw-approx"))
+                        abs_model=hdr.get("ABSMODEL", "powerlaw-approx"), delay_quantiles=dq)
 
 
 def _read_speccube(hdul, ext, name, driver):

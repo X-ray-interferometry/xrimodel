@@ -22,7 +22,7 @@ from xrimodel.engine import (
 )
 from xrimodel.engine.primitives import RSUN_CM, clump_factor
 from xrimodel.engine.system import NE_PER_H, SIGMA_T
-from xrimodel.units import PC_CM, UAS_PER_RAD
+from xrimodel.units import C_CM_S, PC_CM, UAS_PER_RAD
 
 D_PC = 100.0
 UAS_PER_RSUN = RSUN_CM / (D_PC * PC_CM) * UAS_PER_RAD  # ~46.5
@@ -66,6 +66,36 @@ def test_thin_sphere_scatters_tau_of_the_light(extended):
     assert _flux(m, "s_gas") / ref == pytest.approx(tau, rel=0.03)
 
 
+
+
+def test_thin_sphere_delay_distribution():
+    """The delays of a lamp's light scattered by a uniform thin sphere: gas at radius r
+    and angle theta from the line of sight is delayed by r (1 - cos theta) / c, with
+    weight dr / r times the Thomson law, so f(t) ~ integral over r > max(r_in, ct/2) of
+    3/4 (1 + (1 - ct/r)^2) dr / r. Each pixel carries its own distribution: the near and
+    far sides of the sphere share a pixel, so a mean delay per pixel misplaces ~40%."""
+    n0, r_in = 1.5e11, 0.01
+    rc = RSUN_CM / C_CM_S
+    r = np.geomspace(r_in, 1.0, 4001)[None, :]
+    tt = np.linspace(0.0, 2.0, 2001)[:, None]
+    f = np.trapezoid(np.where(r >= np.maximum(r_in, tt / 2), 0.75 * (1 + (1 - tt / r) ** 2) / r,
+                              0.0), r, axis=1)
+    tt = tt[:, 0]
+    cum = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * np.diff(tt))])
+    edges = np.linspace(0.0, 2.0, 21)
+    want = np.diff(np.interp(edges, tt, cum))
+    want /= want.sum()
+    grid = xm.RegularGrid(nx=32, ny=32, scale=2.2 * UAS_PER_RSUN / 32)
+    for bins, lo, hi in [(16, 0.0, 0.025), (0, 0.3, 0.5)]:
+        gas = Shell(name="gas", r_in=r_in, r_out=1.0, n0=n0, absorption="none")
+        system = System3D(name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+                          volumes=[gas], extent=1.05, delay_bins=bins)
+        m = _render(system, grid)
+        lay = [L for L in m.layers if L.name.startswith("s_gas")]
+        assert all((L.delay_quantiles is None) == (bins == 0) for L in lay)
+        psi = sum(xm.transfer_function(L, np.array([2.0, 3.0]), edges * rc)[0] for L in lay)
+        misplaced = 0.5 * np.abs(psi / psi.sum() - want).sum()
+        assert lo <= misplaced < hi
 
 @pytest.mark.parametrize("inclination", [0.0, 70.0])
 def test_bicone_scatters_with_the_thomson_phase_function(inclination):

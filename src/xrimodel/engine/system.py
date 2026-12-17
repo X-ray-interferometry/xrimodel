@@ -60,6 +60,14 @@ k of ``nh_bins``; a volume that both scatters and has lines puts the lines in
 ``<system>_<volume>_lines<k>``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
 emission). With several illuminator groups (lamps, or extended illuminators), reflection
 and scattering layers get the group's name: ``<system>_<body>_<group>``.
+
+Delays: a pixel of a volume layer sees gas at many depths, so its light arrives with a
+spread of delays (the near and far sides of a shell span 0 to 2R/c). Volume layers carry
+that distribution per pixel as ``delay_bins`` equal-flux segments (``delay_quantiles``,
+see :mod:`xrimodel.format.delays`), traced as a histogram of twice as many bins over
+each ray's own delay range: delays never decrease from front to back along a ray, so
+the running sum of the samples' weights is their delay distribution. ``delay_bins=0``
+keeps only the mean delay (``DELAY``). Surfaces keep one delay per pixel.
 """
 
 from __future__ import annotations
@@ -72,6 +80,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..format.delays import quantiles_from_hist
 from ..format.grid import QuadtreeGrid, RegularGrid, decode_uniq, encode_uniq
 from ..format.layers import SpecMapLayer
 from ..format.spectra import Spectrum, gaussian_line, sigma_photoabs
@@ -180,6 +189,7 @@ class System3D:
     supersample_max: int | None = 4  # rays per pixel side where the image needs more
     refine_tol: float = 0.05  # relative brightness error that triggers refinement
     refine_dg: float = 1e-4  # Doppler-factor change across a pixel that does
+    delay_bins: int = 16  # per-pixel delay distribution of volume layers (0: mean only)
     chunk: int = 4096
 
     kind: ClassVar[str] = "system3d"
@@ -421,6 +431,51 @@ class System3D:
             oh = jax.nn.one_hot(kb, nb) * w[..., None]  # (R, N, nb)
             return jnp.stack([jnp.sum(oh * q[..., None], axis=1) for q in qs], -1)
 
+        nd = 2 * int(self.delay_bins)  # traced at twice the stored resolution
+        unit_d = jnp.linspace(0.0, 1.0, nd + 1)
+
+        def delay_range(tau, half, on, lo, hi):
+            """Running earliest and latest delay (R,) of the samples ``on`` of each ray,
+            each spanning tau +- half."""
+            return (jnp.minimum(lo, jnp.min(jnp.where(on, tau - half, jnp.inf), axis=1)),
+                    jnp.maximum(hi, jnp.max(jnp.where(on, tau + half, -jnp.inf), axis=1)))
+
+        def finite_range(lo, hi):
+            ok = hi >= lo
+            lo = jnp.where(ok, lo, 0.0)
+            return lo, jnp.where(ok, hi, lo)
+
+        def delay_hist(ws, col, tau, lo, hi):
+            """Weights ``ws`` per column bin and delay bin (nd equal bins over each ray's
+            [lo, hi]): [(R, nb, nd)]. Along a ray the delay from one source point never
+            decreases from front to back, so the running sum of the weights is the delay
+            CDF. Each sample's weight belongs to its own segment of the ray, between the
+            midpoints to its neighbours, so the CDF is pinned at those midpoints (delays
+            halfway between samples) and is linear in between; it is read at the bin edges
+            by binary search."""
+            kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
+            oh = jax.nn.one_hot(kb, nb)  # (R, N, nb)
+            nsamp = tau.shape[1]
+            knots = jnp.concatenate([tau[:, :1], 0.5 * (tau[:, 1:] + tau[:, :-1]),
+                                     tau[:, -1:]], 1)  # (R, N + 1): segment ends
+            width = jnp.maximum(hi - lo, 1e-9 * (1.0 + jnp.abs(lo)))
+            e = lo[:, None] + width[:, None] * unit_d  # (R, nd + 1)
+            i1 = jnp.clip(jax.vmap(jnp.searchsorted)(knots, e), 1, nsamp)
+            i0 = i1 - 1
+            k0 = jnp.take_along_axis(knots, i0, 1)
+            k1 = jnp.take_along_axis(knots, i1, 1)
+            fr = jnp.clip((e - k0) / jnp.where(k1 > k0, k1 - k0, 1.0), 0.0, 1.0)[..., None]
+            out = []
+            for w in ws:
+                wb = oh * w[..., None]
+                cw = jnp.concatenate([jnp.zeros_like(wb[:, :1]), jnp.cumsum(wb, axis=1)], 1)
+                c0 = jnp.take_along_axis(cw, i0[..., None], 1)
+                c = c0 + fr * (jnp.take_along_axis(cw, i1[..., None], 1) - c0)
+                # every sample's weight lands: strays go into the end bins
+                c = c.at[:, 0].set(0.0).at[:, -1].set(cw[:, -1])
+                out.append(jnp.swapaxes(jnp.diff(c, axis=1), 1, 2))
+            return out
+
         n_c = self.n_coarse
 
         def dl(bl, k):
@@ -500,8 +555,35 @@ class System3D:
                     for ig, g in enumerate(groups):
                         sl = g_slices[ig]
                         parts = [(boost, thomson) for _, _, boost, thomson in scat[iv][ig]]
+                        xk = (jnp.asarray(g["pos"]), jnp.asarray(g["vel"]) / C_CM_S,
+                              jnp.asarray(g["nph"]), ill_grids[sl])
+                        lo = hi = None
+                        if nd:
+                            # delays never decrease from front to back along a ray, so
+                            # the first and last samples with gas bound them
+                            on = front & (nh > 0)
+                            ends = jnp.stack([jnp.argmax(on, 1),
+                                              on.shape[1] - 1 - jnp.argmax(on[:, ::-1], 1)], 1)
+                            p_e = jnp.take_along_axis(p, ends[..., None], 1)  # (R, 2, 3)
+                            ds_e = jnp.take_along_axis(ds, ends, 1)
+                            on_e = jnp.broadcast_to(jnp.any(on, 1)[:, None], ends.shape)
 
-                        def step(acc, xk, nh=nh, beta=beta, bn=bn, parts=parts, d_out=d_out):
+                            def rstep(c, xk, p_e=p_e, ds_e=ds_e, on_e=on_e):
+                                pos = xk[0]
+                                w = p_e - pos
+                                dk = jnp.linalg.norm(w, axis=-1)
+                                wn = jnp.sum(w * n, -1)
+                                tau = (dk - wn) / C_CM_S - jnp.dot(pos, n) / C_CM_S
+                                half = 0.5 * (1.0 - wn / jnp.maximum(dk, 1.0)) * ds_e / C_CM_S
+                                return delay_range(tau, half, on_e, *c), None
+
+                            (lo, hi), _ = jax.lax.scan(
+                                rstep, (jnp.full(R, jnp.inf), jnp.full(R, -jnp.inf)), xk)
+                            lo, hi = finite_range(lo, hi)
+                            out[f"drng:scat:{iv}:{ig}"] = jnp.stack([lo, hi], -1)
+
+                        def step(acc, xk, nh=nh, beta=beta, bn=bn, parts=parts, d_out=d_out,
+                                 lo=lo, hi=hi):
                             pos, bl, nphk, illg = xk
                             w = p - pos
                             dk = jnp.linalg.norm(w, axis=-1)
@@ -521,16 +603,21 @@ class System3D:
                             tau = (dk - jnp.sum(w * n, -1)) / C_CM_S - jnp.dot(pos, n) / C_CM_S
                             col = col_f + col_in
                             qs = (jnp.ones_like(gw), gw, gw**2, tau, col, ne_f + ne_in)
-                            return tuple(
-                                a + binned(ww * boost * (phase if thomson else 1.0), col, qs)
-                                for a, (boost, thomson) in zip(acc, parts)), None
+                            ws = [ww * boost * (phase if thomson else 1.0)
+                                  for boost, thomson in parts]
+                            sums = tuple(a + binned(w, col, qs) for a, w in zip(acc[0], ws))
+                            if not nd:
+                                return (sums, ()), None
+                            hs = delay_hist(ws, col, tau, lo, hi)
+                            return (sums, tuple(a + h for a, h in zip(acc[1], hs))), None
 
-                        xk = (jnp.asarray(g["pos"]), jnp.asarray(g["vel"]) / C_CM_S,
-                              jnp.asarray(g["nph"]), ill_grids[sl])
-                        accs, _ = jax.lax.scan(
-                            step, tuple(jnp.zeros((R, nb, 6)) for _ in parts), xk)
+                        init = (tuple(jnp.zeros((R, nb, 6)) for _ in parts),
+                                tuple(jnp.zeros((R, nb, nd)) for _ in parts) if nd else ())
+                        (accs, hists), _ = jax.lax.scan(step, init, xk)
                         for ip, acc in enumerate(accs):
                             out[f"scat:{iv}:{ig}:{ip}"] = acc
+                        for ip, h in enumerate(hists):  # shapes need no float64
+                            out[f"dly:scat:{iv}:{ig}:{ip}"] = h.astype(jnp.float32)
                 em = v.emission
                 if em:
                     jc, jk = em["j"](p)
@@ -539,6 +626,13 @@ class System3D:
                     ww = jnp.where(front, (jc * gv**2 + jk * gv**3) * ds, 0.0)
                     out[f"vemit:{iv}"] = binned(ww, col_f, (jnp.ones_like(gv), gv, gv**2, tau_o,
                                                             col_f, ne_f))
+                    if nd:
+                        half = 0.5 * ds / C_CM_S
+                        inf = jnp.full(R, jnp.inf)
+                        lo, hi = finite_range(*delay_range(tau_o, half, ww > 0, inf, -inf))
+                        out[f"drng:vemit:{iv}"] = jnp.stack([lo, hi], -1)
+                        out[f"dly:vemit:{iv}"] = \
+                            delay_hist([ww], col_f, tau_o, lo, hi)[0].astype(jnp.float32)
 
             # -- surfaces: reflection of each illuminator group, own emission
             if bodies:
@@ -659,8 +753,52 @@ class System3D:
         layers = []
         multi = len(groups) > 1
 
-        def add_volume_layers(acc, base, tmpl, driver):
+        ray_px = np.searchsorted(starts, np.arange(order.size), side="right") - 1
+        n_rays = np.diff(np.append(starts, order.size))
+        shared = n_rays[ray_px] > 1  # rays of pixels traced with several
+        shared_px = np.flatnonzero(n_rays > 1)
+        shared_starts = np.searchsorted(ray_px[shared], shared_px)
+
+        def pix_sparse(v):
+            """``pix`` for arrays mostly of pixels with one ray: only the others are summed."""
+            out = np.zeros((npix,) + v.shape[1:], v.dtype)
+            out[ray_px[~shared]] = v[~shared]
+            if shared_px.size:
+                out[shared_px] = np.add.reduceat(v[shared], shared_starts, axis=0)
+            return out
+
+        def pixel_delays(hist, ranges):
+            """Each pixel's delay histogram (npix, nb, nd) on nd equal bins over the
+            [lo, hi] (npix,) of its rays, weighted by their areas. Rays of one pixel
+            differ in range, so in pixels of several rays each is moved onto the
+            pixel's bins first."""
+            lo_r, hi_r = ranges[:, 0], ranges[:, 1]
+            lit = hist.sum(axis=(1, 2)) > 0
+            lo = np.minimum.reduceat(np.where(lit, lo_r, np.inf), starts)
+            hi = np.maximum.reduceat(np.where(lit, hi_r, -np.inf), starts)
+            ok = hi >= lo
+            lo, hi = np.where(ok, lo, 0.0), np.where(ok, hi, 0.0)
+            hist = hist * area[:, None, None].astype(hist.dtype)
+            move = np.flatnonzero(lit & ((lo_r != lo[ray_px]) | (hi_r != hi[ray_px])))
+            if move.size:
+                h = hist[move]
+                pr = ray_px[move]
+                e = lo[pr, None] + (hi - lo)[pr, None] * np.linspace(0, 1, nd + 1)
+                wr = np.maximum(hi_r[move] - lo_r[move], 1e-9 * (1.0 + np.abs(lo_r[move])))
+                x = np.clip((e - lo_r[move, None]) / wr[:, None] * nd, 0.0, nd)
+                i = np.minimum(x.astype(int), nd - 1)
+                cum = np.concatenate([np.zeros(h.shape[:2] + (1,)), np.cumsum(h, -1)], -1)
+                ii = np.broadcast_to(i[:, None, :], h.shape[:2] + (nd + 1,))
+                c = np.take_along_axis(cum, ii, -1) + (x - i)[:, None, :] \
+                    * np.take_along_axis(h, np.minimum(ii, nd - 1), -1)
+                c[..., 0], c[..., -1] = 0.0, cum[..., -1]  # each ray's whole weight lands
+                hist[move] = np.diff(c, axis=-1)
+            return lo, hi, pix_sparse(hist)
+
+        def add_volume_layers(acc, base, tmpl, driver, delays=None):
             acc = pix(acc * area[:, None, None])  # (npix, nb, 5)
+            if delays is not None:
+                d_lo, d_hi, d_hist = pixel_delays(*delays)
             for kb in range(nb):
                 w = acc[:, kb, 0]
                 if w.sum() <= 0:
@@ -672,8 +810,10 @@ class System3D:
                         "SIGMA": np.where(w > 0, np.sqrt(np.clip(g2 - gm**2, 0, None)) / gm, 0.0),
                         "DELAY": acc[:, kb, 3] / sf, "NH": self.nh_ism + acc[:, kb, 4] / sf,
                         "NE": acc[:, kb, 5] / sf}
+                dq = None if delays is None else \
+                    quantiles_from_hist(d_lo, d_hi, d_hist[:, kb], self.delay_bins)
                 layers.append(SpecMapLayer(f"{base}{kb}", scene.grid, [tmpl], maps,
-                                           driver=driver))
+                                           driver=driver, delay_quantiles=dq))
 
         def add_surface_layer(acc, mask, name, tmpls, tedges, driver):
             w = pix(np.where(mask, acc[:, 0], 0.0) * area)
@@ -697,12 +837,16 @@ class System3D:
                 group = f"_{g['name']}" if multi else ""
                 for ip, (suffix, tmpl, _, _) in enumerate(scat[iv][ig]):
                     if f"scat:{iv}:{ig}:{ip}" in res:
+                        dly = f"dly:scat:{iv}:{ig}:{ip}"
+                        delays = (res[dly], res[f"drng:scat:{iv}:{ig}"]) if dly in res else None
                         add_volume_layers(res[f"scat:{iv}:{ig}:{ip}"], base + suffix + group,
-                                          tmpl, g["driver"])
+                                          tmpl, g["driver"], delays)
             if f"vemit:{iv}" in res:
                 em = v.emission
+                delays = (res[f"dly:vemit:{iv}"], res[f"drng:vemit:{iv}"]) \
+                    if f"dly:vemit:{iv}" in res else None
                 add_volume_layers(res[f"vemit:{iv}"], f"{self.name}_{v.name}_emit",
-                                  build_spectrum(em["spectrum"], edges), em["driver"])
+                                  build_spectrum(em["spectrum"], edges), em["driver"], delays)
         if bodies:
             which = res["which"]
             for ib, b in enumerate(bodies):
@@ -795,7 +939,7 @@ def _needs_refinement(res, grid, ss, tol, dg):
     which = res.get("which")
     emitters = []
     for key, acc in res.items():
-        if key in ("tau_es", "which"):
+        if key in ("tau_es", "which") or key.startswith(("dly:", "drng:")):
             continue
         a = acc.sum(axis=1) if acc.ndim == 3 else acc  # summed over column bins
         if acc.ndim == 2 and which is not None:  # a surface quantity: split by body
