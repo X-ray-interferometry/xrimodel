@@ -50,8 +50,11 @@ for phase in (0.0, 0.25, 0.5):
 
 # quick look at phase 0.5: band images of the extended layers, delay map, spectra
 m = xm.read_model(here / "cygx1_phase0.50.fits")
-ext_layers = [L for L in m.layers if L.grid.n > 1]
-g = ext_layers[0].grid
+g = grid
+# extended layers, each put back on the scene grid (they are stored cropped to where they
+# have light); the corona and the disc's thermal emission are points
+ext_layers = [L.on_grid(g) for L in m.layers
+              if not L.name.endswith(("_corona", "_disc_bb"))]
 ext = [g.x0 + g.nx/2*g.scale, g.x0 - g.nx/2*g.scale, g.y0 - g.ny/2*g.scale, g.y0 + g.ny/2*g.scale]
 pix_sr = (g.scale / UAS_PER_RAD) ** 2
 def band_image(lo, hi, layers):

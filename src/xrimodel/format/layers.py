@@ -96,6 +96,36 @@ class SpecMapLayer:
                 raise ValueError("delay_quantiles must not decrease along each row")
             self.delay_quantiles = q
 
+    def cropped(self) -> SpecMapLayer:
+        """This layer on the smallest part of its grid that holds all its light (a window
+        of a regular grid, the lit leaves of a quadtree), so files and sampling skip its
+        dark pixels; ``on_grid`` undoes it. Returns the layer itself if nothing is dark."""
+        c = self.grid.crop(self.maps["NORM"] > 0)
+        if c is None or c[0].n == self.grid.n:
+            return self
+        sub, idx = c
+        q = self.delay_quantiles
+        return SpecMapLayer(self.name, sub, self.templates, {k: v[idx] for k, v in self.maps.items()},
+                            driver=self.driver, abs_model=self.abs_model,
+                            delay_quantiles=None if q is None else q[idx])
+
+    def on_grid(self, grid) -> SpecMapLayer:
+        """This layer on ``grid``, which its own grid is part of (a cropped layer on its
+        scene's grid): pixels outside it are dark, with default maps."""
+        idx = grid.locate(self.grid)
+        if idx.size == grid.n:
+            return self
+        maps = {}
+        for p in SPECMAP_PLANES:
+            maps[p] = np.full(grid.n, float(SPECMAP_DEFAULTS.get(p, 0.0)))
+            maps[p][idx] = self.maps[p]
+        q = self.delay_quantiles
+        if q is not None:
+            q, q_part = np.repeat(maps["DELAY"][:, None], q.shape[1], axis=1), q
+            q[idx] = q_part
+        return SpecMapLayer(self.name, grid, self.templates, maps, driver=self.driver,
+                            abs_model=self.abs_model, delay_quantiles=q)
+
     def delay_range(self) -> tuple[np.ndarray, np.ndarray]:
         """Earliest and latest delay of each pixel's light."""
         q = self.delay_quantiles

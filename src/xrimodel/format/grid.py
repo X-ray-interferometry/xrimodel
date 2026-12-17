@@ -111,6 +111,32 @@ class RegularGrid:
             "GRIDY0": (float(self.y0), "[uas] grid centre, North offset from REFDEC"),
         }
 
+    def crop(self, mask):
+        """(sub-grid, indices): the smallest window of this grid holding every pixel where
+        ``mask`` is True, and the flat indices here of its pixels; None if there are none."""
+        m = np.asarray(mask, bool).reshape(self.shape)
+        rows, cols = np.flatnonzero(m.any(axis=1)), np.flatnonzero(m.any(axis=0))
+        if rows.size == 0:
+            return None
+        iy0, iy1, ix0, ix1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+        sub = RegularGrid(nx=int(ix1 - ix0), ny=int(iy1 - iy0), scale=self.scale,
+                          x0=float(self.x0 - ((ix0 + ix1) / 2 - self.nx / 2) * self.scale),
+                          y0=float(self.y0 + ((iy0 + iy1) / 2 - self.ny / 2) * self.scale))
+        return sub, (np.arange(iy0, iy1)[:, None] * self.nx + np.arange(ix0, ix1)).ravel()
+
+    def locate(self, sub) -> np.ndarray:
+        """Flat indices here of the pixels of ``sub``, a window of this grid."""
+        if not isinstance(sub, RegularGrid) or not np.isclose(sub.scale, self.scale):
+            raise ValueError("not a window of this grid: pixels differ")
+        fx = (self.x0 - sub.x0) / self.scale + (self.nx - sub.nx) / 2
+        fy = (sub.y0 - self.y0) / self.scale + (self.ny - sub.ny) / 2
+        ix0, iy0 = round(fx), round(fy)
+        if (abs(fx - ix0) > 1e-6 or abs(fy - iy0) > 1e-6 or ix0 < 0 or iy0 < 0
+                or ix0 + sub.nx > self.nx or iy0 + sub.ny > self.ny):
+            raise ValueError("not a window of this grid: pixels do not line up")
+        return (np.arange(iy0, iy0 + sub.ny)[:, None] * self.nx
+                + np.arange(ix0, ix0 + sub.nx)).ravel()
+
     @classmethod
     def from_header(cls, hdr, shape) -> RegularGrid:
         ny, nx = shape
@@ -222,6 +248,25 @@ class QuadtreeGrid:
             iy = np.concatenate([2 * py, 2 * py, 2 * py + 1, 2 * py + 1])
             level += 1
         return cls(uniq=np.sort(np.concatenate(leaves)), root_size=float(root_size), x0=x0, y0=y0)
+
+    def crop(self, mask):
+        """(sub-grid, indices): the leaves where ``mask`` is True (a quadtree need not
+        cover its root), and their flat indices here; None if there are none."""
+        idx = np.flatnonzero(np.asarray(mask, bool))
+        if idx.size == 0:
+            return None
+        return QuadtreeGrid(uniq=self.uniq[idx], root_size=self.root_size, x0=self.x0,
+                            y0=self.y0), idx
+
+    def locate(self, sub) -> np.ndarray:
+        """Flat indices here of the leaves of ``sub``, a subset of this grid's leaves."""
+        if (not isinstance(sub, QuadtreeGrid) or not np.isclose(sub.root_size, self.root_size)
+                or not np.isclose(sub.x0, self.x0) or not np.isclose(sub.y0, self.y0)):
+            raise ValueError("not a part of this grid: roots differ")
+        idx = np.clip(np.searchsorted(self.uniq, sub.uniq), 0, self.n - 1)
+        if not np.array_equal(self.uniq[idx], sub.uniq):
+            raise ValueError("not a part of this grid: leaves missing")
+        return idx
 
     def header(self) -> dict:
         return {

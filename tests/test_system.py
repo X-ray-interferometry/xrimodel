@@ -135,9 +135,10 @@ def test_incident_column_is_added_to_the_scattered_light():
         volumes=[Shell(name="abs", r_in=0.2, r_out=0.3, n0=n1, scatter=0.0),
                  Shell(name="sc", r_in=0.5, r_out=1.0, n0=1e9, absorption="none")],
         extent=1.05, column_grid=(48, 96, 256))
-    m = _render(system, xm.RegularGrid(nx=48, ny=48, scale=2.2 * UAS_PER_RSUN / 48))
-    layers = [L for L in m.layers if L.name.startswith("s_sc")]
-    x, y = layers[0].grid.centres()
+    grid = xm.RegularGrid(nx=48, ny=48, scale=2.2 * UAS_PER_RSUN / 48)
+    m = _render(system, grid)
+    layers = [L.on_grid(grid) for L in m.layers if L.name.startswith("s_sc")]  # cropped
+    x, y = grid.centres()
     b = np.hypot(x, y) / UAS_PER_RSUN
     w = sum(L.maps["NORM"] for L in layers)
     wnh = sum(L.maps["NORM"] * L.maps["NH"] for L in layers)
@@ -164,13 +165,38 @@ def test_column_bins_keep_the_soft_x_ray_transmission():
             extent=1.05, nh_bins=bins, delay_bins=0)
         grid = xm.RegularGrid(nx=32, ny=32, scale=2.2 * UAS_PER_RSUN / 32)
         m = _render(system, grid)
-        layers = [L for L in m.layers if L.name.startswith("s_sc")]
+        layers = [L.on_grid(grid) for L in m.layers if L.name.startswith("s_sc")]
         x, y = grid.centres()
         inner = np.hypot(x, y) < 0.18 * UAS_PER_RSUN  # sight lines through the absorber
         flux.append([sum(xm.specmap_projection(L, edges=np.linspace(lo, hi, 21))[1][inner].sum()
                          for L in layers) for lo, hi in ((1.5, 2.0), (2.0, 3.0), (3.0, 6.0))])
     np.testing.assert_allclose(flux[0][1:], flux[1][1:], rtol=0.05)
     assert flux[0][0] == pytest.approx(flux[1][0], rel=0.15)
+
+
+def test_cropped_layers_hold_the_same_light():
+    """Layers are cropped to where they have light; put back on the scene grid they
+    equal the uncropped render exactly, delay distributions included."""
+    grid = xm.RegularGrid(nx=40, ny=40, scale=4.0 * UAS_PER_RSUN / 40)
+    out = []
+    for crop in (True, False):
+        system = System3D(
+            name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+            volumes=[Shell(name="abs", r_in=0.2, r_out=0.3, n0=3e22 / (0.1 * RSUN_CM), scatter=0.0),
+                     Shell(name="sc", r_in=0.5, r_out=1.0, n0=1e9, absorption="none")],
+            extent=1.05, delay_bins=4, crop=crop)
+        out.append(_render(system, grid))
+    cropped, full = out
+    assert [L.name for L in cropped.layers] == [L.name for L in full.layers]
+    ext = [(a, b) for a, b in zip(cropped.layers, full.layers) if b.grid.n > 1]
+    assert ext and all(a.grid.n < 0.6 * grid.n for a, _ in ext)
+    for a, b in ext:
+        back = a.on_grid(grid)
+        assert np.array_equal(back.maps["NORM"], b.maps["NORM"]), a.name
+        lit = b.maps["NORM"] > 0  # dark pixels' other maps mean nothing
+        for k in ("G", "SIGMA", "DELAY", "NH", "NE"):
+            assert np.array_equal(back.maps[k][lit], b.maps[k][lit]), (a.name, k)
+        assert np.array_equal(back.delay_quantiles[lit], b.delay_quantiles[lit]), a.name
 
 
 @pytest.mark.parametrize("profile", ["uniform", "gaussian"])
@@ -372,7 +398,7 @@ def _spot_star(grid, inclination=20.0, omega=2e-3, **kw):
                                                          "intensity": i0}]})
     sysm = System3D(name="s", length_unit="Rsun", bodies=[star], inclination=inclination, **kw)
     m = _render(sysm, grid)
-    return m.layer("s_star_emit"), sysm._last["refined"], i0
+    return m.layer("s_star_emit").on_grid(grid), sysm._last["refined"], i0
 
 
 @pytest.mark.parametrize("quadtree", [False, True])

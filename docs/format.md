@@ -73,7 +73,9 @@ Rest-frame templates plus per-pixel planes:
 | `NE` | electron column along the line of sight (cm^-2): Klein-Nishina scattering out of the beam | 0 |
 
 Regular grid: a 3-D image (plane, y, x) with a TAN WCS on axes 1-2 and `PLANEn` keywords.
-Adaptive grid: a BINTABLE with `NUNIQ` and one column per plane. Header: `NTEMPL`, `TEMPLk`,
+Adaptive grid: a BINTABLE with `NUNIQ` and one column per plane. Each layer has its own grid:
+layers of one scene may cover different windows of the same pixels (or different leaves of
+the same quadtree), each only where it has light. Header: `NTEMPL`, `TEMPLk`,
 `ABSMODEL` (`powerlaw-approx` or `tbabs`).
 
 Optional per-pixel delay distribution (`SDLY_<layer>`, named by the SPECMAP header keyword

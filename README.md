@@ -103,6 +103,11 @@ transmission where the bin's columns reach one absorption depth, not the mean co
 which would make soft X-rays too faint wherever columns vary. Against 61 narrow bins, the
 AGN example's soft bands are within ~6% (the mean column over decade-wide bins was off by
 up to 53%).
+Each layer is stored only on the part of the scene grid where it has light (`crop`): a
+window of a regular grid, the lit leaves of a quadtree. A clumpy BLR's layers then take a
+few pixels each instead of a full map, which halves the AGN example's file (37 to 19 MB at
+8 bins). `layer.on_grid(scene.grid)` puts a layer back on the full grid, to add maps
+across layers.
 Every emitter carries Doppler factors (including the lamps' own motion), light-travel
 delays and columns, and reprocessed layers follow their illuminator's driver.
 

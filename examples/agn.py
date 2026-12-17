@@ -48,7 +48,9 @@ for L in model.layers:
     print(f"{L.name:14s} {L.mean_photon_flux():.3e} photons/s/cm^2")
 
 # band images of the extended light
-ext_layers = [L for L in model.layers if L.grid.n > 1]
+# extended layers, each put back on the scene grid (they are stored cropped to where
+# they have light); the corona is a point
+ext_layers = [L.on_grid(grid) for L in model.layers if L.name != "agn_corona"]
 pix_sr = (grid.scale / UAS_PER_RAD) ** 2
 
 
@@ -68,7 +70,7 @@ outline = System3D(name="o", length_unit="pc", inclination=agn.inclination,
                                  emission={"spectrum": corona, "intensity": 1.0})])
 sc_o = Scene(ra=scene.ra, dec=scene.dec, distance_pc=scene.distance_pc, grid=grid)
 sc_o.add(outline)
-silhouette = grid.to_image(sc_o.render().layer("o_torus_emit").maps["NORM"] > 0)
+silhouette = grid.to_image(sc_o.render().layer("o_torus_emit").on_grid(grid).maps["NORM"] > 0)
 
 half = grid.nx / 2 * grid.scale / 1e3
 extent = [half, -half, -half, half]

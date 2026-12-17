@@ -60,7 +60,9 @@ k of ``nh_bins``, whose NH gives the mean transmission of its light where its co
 one absorption depth; a volume that both scatters and has lines puts the lines in
 ``<system>_<volume>_lines<k>``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
 emission). With several illuminator groups (lamps, or extended illuminators), reflection
-and scattering layers get the group's name: ``<system>_<body>_<group>``.
+and scattering layers get the group's name: ``<system>_<body>_<group>``. Each layer is
+stored on the smallest part of the scene's grid that holds its light (``crop``; undo with
+``layer.on_grid(scene.grid)``).
 
 Delays: a pixel of a volume layer sees gas at many depths, so its light arrives with a
 spread of delays (the near and far sides of a shell span 0 to 2R/c). Volume layers carry
@@ -193,6 +195,7 @@ class System3D:
     refine_tol: float = 0.05  # relative brightness error that triggers refinement
     refine_dg: float = 1e-4  # Doppler-factor change across a pixel that does
     delay_bins: int = 16  # per-pixel delay distribution of volume layers (0: mean only)
+    crop: bool = True  # store each layer only where it has light (layer.on_grid undoes it)
     chunk: int = 4096
 
     kind: ClassVar[str] = "system3d"
@@ -818,6 +821,9 @@ class System3D:
                 hist[move] = np.diff(c, axis=-1)
             return lo, hi, pix_sparse(hist)
 
+        def add_layer(lay):
+            layers.append(lay.cropped() if self.crop else lay)
+
         def add_volume_layers(acc, base, tmpl, driver, delays=None):
             acc = pix(acc * area[:, None, None])  # (npix, nb, 5)
             if delays is not None:
@@ -837,8 +843,8 @@ class System3D:
                         "NE": acc[:, kb, 5] / sf}
                 dq = None if delays is None else \
                     quantiles_from_hist(d_lo, d_hi, d_hist[:, kb], self.delay_bins)
-                layers.append(SpecMapLayer(f"{base}{kb}", scene.grid, [tmpl], maps,
-                                           driver=driver, delay_quantiles=dq))
+                add_layer(SpecMapLayer(f"{base}{kb}", scene.grid, [tmpl], maps,
+                                       driver=driver, delay_quantiles=dq))
 
         def add_surface_layer(acc, mask, name, tmpls, tedges, driver):
             w = pix(np.where(mask, acc[:, 0], 0.0) * area)
@@ -854,7 +860,7 @@ class System3D:
                     "SIGMA": np.where(w > 0, np.sqrt(np.clip(g2 - gm**2, 0, None)) / gm, 0.0),
                     "DELAY": q[2] / sf, "NH": self.nh_ism + q[3] / sf, "TIDX": tidx,
                     "NE": q[5] / sf}
-            layers.append(SpecMapLayer(name, scene.grid, tmpls, maps, driver=driver))
+            add_layer(SpecMapLayer(name, scene.grid, tmpls, maps, driver=driver))
 
         for iv, v in enumerate(vols):
             for ig, g in enumerate(groups):

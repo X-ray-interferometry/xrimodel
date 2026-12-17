@@ -112,6 +112,42 @@ def test_roundtrip_all_layer_types(tmp_path, grid):
     assert np.allclose(ph.x, m.layer("phl").x) and ph.area == 50.0
 
 
+@pytest.mark.parametrize("grid", [
+    xm.RegularGrid(nx=24, ny=16, scale=1.5, x0=10.0, y0=-5.0),
+    xm.QuadtreeGrid.refine(40.0, lambda x, y, s: np.hypot(x, y) < 2 * s, max_level=5, x0=3.0),
+])
+def test_cropped_layer_keeps_its_pixels(tmp_path, grid):
+    """A layer cropped to where it has light keeps those pixels where they were (also
+    through a FITS file), and on_grid puts it back on its scene grid unchanged."""
+    e = np.linspace(0.5, 10.0, 200)
+    rng = np.random.default_rng(3)
+    x, y = grid.centres()
+    lit = (x - 12.0) ** 2 + (y + 3.0) ** 2 < 6.0**2
+    maps = {"NORM": np.where(lit, rng.random(grid.n), 0.0), "G": 0.8 + 0.4 * rng.random(grid.n),
+            "DELAY": 10 * rng.random(grid.n), "NH": 1e22 * rng.random(grid.n)}
+    dq = np.sort(rng.random((grid.n, 5)) * 30.0, axis=1)
+    lay = xm.SpecMapLayer("s", grid, [xm.gaussian_line(e, 6.4, 0.02)], maps, delay_quantiles=dq)
+    c = lay.cropped()
+    assert lit.sum() <= c.grid.n < 0.5 * grid.n
+    assert c.mean_photon_flux() == pytest.approx(lay.mean_photon_flux(), rel=1e-12)
+    idx = grid.locate(c.grid)
+    cx, cy = c.grid.centres()
+    assert np.allclose(cx, x[idx]) and np.allclose(cy, y[idx])
+    back = c.on_grid(grid)
+    for k in ("NORM", "G", "DELAY", "NH"):
+        assert np.array_equal(back.maps[k][lit], lay.maps[k][lit]), k
+    assert np.all(back.maps["NORM"][~lit] == 0)
+    assert np.array_equal(back.delay_quantiles[lit], dq[lit])
+    m = xm.Model(ra=10.0, dec=20.0)
+    m.add(c)
+    xm.write_model(m, tmp_path / "c.fits")
+    r = xm.read_model(tmp_path / "c.fits").layer("s").on_grid(grid)
+    assert np.allclose(r.maps["NORM"], back.maps["NORM"], rtol=1e-6)
+    assert lay.cropped().cropped().grid.n == c.grid.n
+    with pytest.raises(ValueError):
+        xm.RegularGrid(nx=4, ny=4, scale=1.0).locate(xm.RegularGrid(nx=2, ny=2, scale=1.0, x0=0.3))
+
+
 def test_simput_row_flux_matches_layer(tmp_path):
     """SIMPUT-only readers normalise by FLUX: it must equal the layer's energy flux."""
     grid = xm.RegularGrid(nx=24, ny=16, scale=1.5)
