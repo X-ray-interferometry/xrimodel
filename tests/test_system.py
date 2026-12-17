@@ -5,10 +5,13 @@ import pytest
 
 pytest.importorskip("jax")
 
+import jax.numpy as jnp  # noqa: E402
+
 import xrimodel as xm
 from xrimodel.engine import (
     BetaWind,
     BiCone,
+    CustomVolume,
     GasTorus,
     Jet,
     Lamp,
@@ -376,11 +379,13 @@ def test_renders_reuse_the_compiled_tracer():
                         volumes=[gas], extent=1.05, supersample=1, chunk=256)
         return _render(sysm, xm.RegularGrid(nx=12, ny=12, scale=10.0))
 
-    scene(1e11, 30.0, 0.1)  # compile
-    hits = raytrace.reuse_stats["hits"]
+    scene(1e11, 30.0, 0.1)  # trace and compile
+    stats = dict(raytrace.reuse_stats)
     m = scene(2e11, 50.0, 0.2)
-    assert raytrace.reuse_stats["hits"] - hits == 2  # column grid and tracer
+    new = {k: raytrace.reuse_stats[k] - stats[k] for k in stats}
+    assert new == {"hits": 0, "misses": 0, "untraced": 2}  # column grid and tracer
     raytrace._REUSABLE.clear()
+    raytrace._LIFTED.clear()
     misses = raytrace.reuse_stats["misses"]
     fresh = scene(2e11, 50.0, 0.2)
     assert raytrace.reuse_stats["misses"] - misses == 2
@@ -388,7 +393,50 @@ def test_renders_reuse_the_compiled_tracer():
         assert a.name == b.name
         for k in b.maps:
             assert np.array_equal(a.maps[k], b.maps[k]), (a.name, k)
+    lift = raytrace._lift
+    try:  # as traced with its arrays built in, every time
+        raytrace._lift = lambda *a: None
+        raytrace._LIFTED.clear()
+        traced = scene(2e11, 50.0, 0.2)
+    finally:
+        raytrace._lift = lift
+        raytrace._LIFTED.clear()
+    for a, b in zip(m.layers, traced.layers):
+        for k in b.maps:
+            np.testing.assert_allclose(a.maps[k], b.maps[k], rtol=1e-9, atol=0, err_msg=a.name + k)
     assert system._LITERAL_PARAMS  # exponents stay literals
+
+
+_TABLE = np.array([1e10])  # read by the densities below, from the module's globals
+
+
+@pytest.mark.parametrize("reads", [False, True])
+def test_renders_see_arrays_changed_in_place(reads):
+    """A render that skips tracing takes the arrays its code reaches as they are now; code
+    that reads an array's value while tracing (here float()) is traced every time."""
+    def density(p):
+        n = float(_TABLE[0]) if reads else jnp.asarray(_TABLE)[0]
+        return jnp.where(jnp.linalg.norm(p, axis=-1) < RSUN_CM, n, 0.0)
+
+    def flux():
+        gas = CustomVolume(name="gas", density=density, bound_radius=RSUN_CM, absorption="none",
+                           n_fine=24)
+        sysm = System3D(name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+                        volumes=[gas], extent=1.05, supersample=1, delay_bins=0)
+        m = _render(sysm, xm.RegularGrid(nx=8, ny=8, scale=60.0))
+        return sum(L.mean_photon_flux() for L in m.layers if L.name.startswith("s_gas"))
+
+    from xrimodel.engine import raytrace
+
+    try:
+        f1 = flux()
+        _TABLE[0] = 2e10
+        untraced = raytrace.reuse_stats["untraced"]
+        f2 = flux()
+    finally:
+        _TABLE[0] = 1e10
+    assert raytrace.reuse_stats["untraced"] - untraced == (0 if reads else 2)
+    assert f1 > 0 and f2 == pytest.approx(2 * f1, rel=1e-9)
 
 
 def _spot_star(grid, inclination=20.0, omega=2e-3, **kw):

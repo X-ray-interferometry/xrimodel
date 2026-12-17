@@ -156,16 +156,20 @@ _LITERAL_PARAMS = frozenset({"index", "beta", "flare"})
 
 
 def _with_array_params(prim):
-    """A copy of a primitive whose float parameters are 0-d arrays: the closures its
-    ``build`` makes then hold them as array constants, which :func:`reusable_jit` passes
-    as arguments, instead of writing them into the program as literals (scenes differing
-    in such a parameter then share a compiled tracer)."""
+    """A copy of a primitive whose float parameters are 0-d arrays and whose tuples of
+    numbers are arrays: the closures its ``build`` makes then hold them as array
+    constants, which :func:`reusable_jit` passes as arguments, instead of writing them
+    into the program as literals (scenes differing in such a parameter then share a
+    compiled tracer, and skip tracing)."""
     kw = {}
     for f in fields(prim):
         v = getattr(prim, f.name)
         if f.init and f.name not in _LITERAL_PARAMS and not isinstance(v, bool) and (
                 isinstance(v, float) or (isinstance(v, int) and f.type == "float")):
             kw[f.name] = jnp.asarray(float(v))
+        elif f.init and isinstance(v, tuple) and v and all(
+                isinstance(x, (int, float, np.number)) and not isinstance(x, bool) for x in v):
+            kw[f.name] = np.asarray(v, float)  # positions, axes, velocities
     return replace(prim, **kw) if kw else prim
 
 
@@ -383,6 +387,7 @@ class System3D:
             g_slices.append(slice(k0, k0 + len(g["nph"])))
             k0 += len(g["nph"])
         dlog = np.log(r_g[1] / r_g[0])
+        absorb_illumination = bool(self.absorb_illumination)  # (traced code must not hold self)
 
         def from_illum(p, pos, illg):
             """(absorbing column, electron column, lit fraction) between the illuminator
@@ -415,7 +420,7 @@ class System3D:
             # illuminator), so gas just in front of a lit surface is not darkened
             lit = jnp.clip(1.0 - inner[..., 2], 0.0, 1.0)
             col, cole = jnp.maximum(col, 0.0), jnp.maximum(cole, 0.0)
-            if not self.absorb_illumination:
+            if not absorb_illumination:
                 col, cole = jnp.zeros_like(col), jnp.zeros_like(cole)
             return col, cole, lit
 

@@ -162,7 +162,9 @@ The first `render` of a scene compiles its ray tracer (~1-2 s). Later renders in
 process reuse it when only parameter values change (orbital phase, inclination, densities,
 sizes, masses, distance, spectra): what is compiled depends on the scene's structure (its
 parts and their options, grid chunk and sample counts) and on the density and velocity
-exponents (`index`, `beta`, `flare`), which stay built in for speed.
+exponents (`index`, `beta`, `flare`), which stay built in for speed. They also skip
+tracing it: the arrays its code reaches become inputs of the program, so only the first
+render of each structure traces it (~0.2-0.4 s).
 `xrimodel.engine.enable_compilation_cache()` also keeps compiled programs on disk
 (`~/.cache/xrimodel/jax` by default), so a new process skips compiling scenes of a
 structure it has rendered before.
