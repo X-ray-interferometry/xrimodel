@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("jax")
 
-import jax.numpy as jnp  # noqa: E402
+import jax.numpy as jnp
 
 import xrimodel as xm
 from xrimodel.engine import (
