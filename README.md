@@ -114,9 +114,12 @@ scene.add(agn)
 model = scene.render()   # layers agn_corona, agn_torus, agn_cones0..3
 ```
 
-`examples/agn.py` adds a clumpy broad-line region and plots the images. The renderer
-warns when the electron-scattering optical depth along a ray exceeds ~0.3, where the
-single-scattering treatment stops being accurate.
+`examples/agn.py` adds a clumpy broad-line region and plots the images. Scattered light
+follows the Thomson angular law 3/4 (1 + cos² θ), so a bicone looks brighter face-on than
+edge-on; fluorescent lines are isotropic and, for a volume that also scatters, come in
+their own layers (`agn_blr_lines0..3`). The renderer warns when the electron-scattering
+optical depth along a ray exceeds ~0.3, where the single-scattering treatment stops being
+accurate.
 
 ### An X-ray binary
 

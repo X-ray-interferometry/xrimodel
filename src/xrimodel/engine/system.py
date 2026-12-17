@@ -16,7 +16,9 @@ What the renderer does, per sky ray (sub-pixel samples of the scene's grid):
   front of every emitter;
 * electron-scatters (and line-reprocesses) the light of every illuminator off every
   volume, with the illuminator's photon flux, light-travel delay, Doppler shift and the
-  column and shadows between illuminator and gas;
+  column and shadows between illuminator and gas; the scattered continuum follows the
+  Thomson phase function 3/4 (1 + cos^2 theta) in the angle between the incident light
+  and the line of sight, fluorescent lines are isotropic;
 * reflects every illuminator off the visible surface (angular law mu_i / (mu_i + mu_e),
   pexmon or approximate templates by emission angle), shadowed by any body on the
   segment to the illuminator (sampled at 48 points);
@@ -54,7 +56,8 @@ not above ``supersample``) traces every pixel uniformly with ``supersample`` ray
 
 Layers: ``<system>_<lamp>`` (point sources), ``<system>_<body>`` (reflection),
 ``<system>_<volume><k>`` (scattering, split by the column in front of the emission: bin
-k of ``nh_bins``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
+k of ``nh_bins``; a volume that both scatters and has lines puts the lines in
+``<system>_<volume>_lines<k>``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
 emission). With several illuminator groups (lamps, or extended illuminators), reflection
 and scattering layers get the group's name: ``<system>_<body>_<group>``.
 """
@@ -112,16 +115,24 @@ def reflection_templates(edges, spec: dict, incident: Spectrum, mu_edges):
     return [Spectrum(edges, cont + line.values, "refl_approx")], np.array([0.0, 1.0])
 
 
-def scatter_template(incident: Spectrum, scatter: float, lines):
-    """Scattered continuum plus lines; returns (template, photons per Thomson-scattered
-    incident photon)."""
-    v = scatter * incident.values
+def scatter_parts(incident: Spectrum, scatter: float, lines):
+    """What a volume sends out per Thomson-scattered incident photon, as
+    [(layer suffix, template, photons per scattered photon, Thomson angular law)]: the
+    electron-scattered continuum, which follows the Thomson phase function, and the
+    fluorescent lines, which are isotropic. A volume with both gets a layer for each."""
     nflux = incident.photon_flux()
+    v = np.zeros_like(incident.values)
     for ln in lines:
         v = v + gaussian_line(incident.edges, float(ln["e0"]), float(ln.get("sigma", 0.01)),
                               flux=float(ln["yield"]) * nflux).values
-    t = Spectrum(incident.edges, v, "scattered")
-    return t, t.photon_flux() / nflux
+    parts = []
+    if float(scatter) > 0:
+        parts.append(("", Spectrum(incident.edges, float(scatter) * incident.values, "scattered"),
+                      float(scatter), True))
+    if lines:
+        t = Spectrum(incident.edges, v, "lines")
+        parts.append(("_lines" if parts else "", t, t.photon_flux() / nflux, False))
+    return parts
 
 
 # --------------------------------------------------------------------------- component
@@ -397,7 +408,7 @@ class System3D:
         refl = [[reflection_templates(edges, g["spec"], g["spectrum"], mu_edges)
                  if b.reflection == "neutral" else ([g["spectrum"]], np.array([0.0, 1.0]))
                  for g in groups] for b in bodies]
-        scat = [[scatter_template(g["spectrum"], v.scatter, v.lines) for g in groups]
+        scat = [[scatter_parts(g["spectrum"], v.scatter, v.lines) for g in groups]
                 for v in vols]
         albedo = jnp.asarray([b.albedo if b.reflection else 0.0 for b in bodies] or [0.0])
         scattering = [float(v.scatter) > 0 or bool(v.lines) for v in vols]
@@ -488,9 +499,9 @@ class System3D:
                     d_out = doppler(vel, n)
                     for ig, g in enumerate(groups):
                         sl = g_slices[ig]
-                        boost = scat[iv][ig][1]
+                        parts = [(boost, thomson) for _, _, boost, thomson in scat[iv][ig]]
 
-                        def step(acc, xk, nh=nh, beta=beta, bn=bn, boost=boost, d_out=d_out):
+                        def step(acc, xk, nh=nh, beta=beta, bn=bn, parts=parts, d_out=d_out):
                             pos, bl, nphk, illg = xk
                             w = p - pos
                             dk = jnp.linalg.norm(w, axis=-1)
@@ -500,17 +511,26 @@ class System3D:
                             d_in = dl(bl, k_in)
                             bk = 1 - jnp.sum(beta * k_in, -1)
                             gw = d_in * bk / bn
-                            eta = NE_PER_H * nh * SIGMA_T * fl / (4 * np.pi) * boost
+                            eta = NE_PER_H * nh * SIGMA_T * fl / (4 * np.pi)
                             ww = jnp.where(front, eta * d_in**3 * bk * d_out**2 * ds, 0.0)
+                            # Thomson phase function in the scattering angle between the
+                            # incident direction and the line of sight (frame of the scene:
+                            # aberration by the gas's motion is a correction of order v/c)
+                            mu_s = jnp.sum(k_in * n, -1)
+                            phase = 0.75 * (1.0 + mu_s * mu_s)
                             tau = (dk - jnp.sum(w * n, -1)) / C_CM_S - jnp.dot(pos, n) / C_CM_S
                             col = col_f + col_in
-                            return acc + binned(ww, col, (jnp.ones_like(gw), gw, gw**2, tau,
-                                                          col, ne_f + ne_in)), None
+                            qs = (jnp.ones_like(gw), gw, gw**2, tau, col, ne_f + ne_in)
+                            return tuple(
+                                a + binned(ww * boost * (phase if thomson else 1.0), col, qs)
+                                for a, (boost, thomson) in zip(acc, parts)), None
 
                         xk = (jnp.asarray(g["pos"]), jnp.asarray(g["vel"]) / C_CM_S,
                               jnp.asarray(g["nph"]), ill_grids[sl])
-                        acc, _ = jax.lax.scan(step, jnp.zeros((R, nb, 6)), xk)
-                        out[f"scat:{iv}:{ig}"] = acc
+                        accs, _ = jax.lax.scan(
+                            step, tuple(jnp.zeros((R, nb, 6)) for _ in parts), xk)
+                        for ip, acc in enumerate(accs):
+                            out[f"scat:{iv}:{ig}:{ip}"] = acc
                 em = v.emission
                 if em:
                     jc, jk = em["j"](p)
@@ -673,9 +693,12 @@ class System3D:
 
         for iv, v in enumerate(vols):
             for ig, g in enumerate(groups):
-                if f"scat:{iv}:{ig}" in res:
-                    base = f"{self.name}_{v.name}" + (f"_{g['name']}" if multi else "")
-                    add_volume_layers(res[f"scat:{iv}:{ig}"], base, scat[iv][ig][0], g["driver"])
+                base = f"{self.name}_{v.name}"
+                group = f"_{g['name']}" if multi else ""
+                for ip, (suffix, tmpl, _, _) in enumerate(scat[iv][ig]):
+                    if f"scat:{iv}:{ig}:{ip}" in res:
+                        add_volume_layers(res[f"scat:{iv}:{ig}:{ip}"], base + suffix + group,
+                                          tmpl, g["driver"])
             if f"vemit:{iv}" in res:
                 em = v.emission
                 add_volume_layers(res[f"vemit:{iv}"], f"{self.name}_{v.name}_emit",

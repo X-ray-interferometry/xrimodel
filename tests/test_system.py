@@ -8,6 +8,7 @@ pytest.importorskip("jax")
 import xrimodel as xm
 from xrimodel.engine import (
     BetaWind,
+    BiCone,
     GasTorus,
     Jet,
     Lamp,
@@ -64,6 +65,35 @@ def test_thin_sphere_scatters_tau_of_the_light(extended):
     m = _render(system, _centre_grid(1.1 * UAS_PER_RSUN))
     assert _flux(m, "s_gas") / ref == pytest.approx(tau, rel=0.03)
 
+
+
+@pytest.mark.parametrize("inclination", [0.0, 70.0])
+def test_bicone_scatters_with_the_thomson_phase_function(inclination):
+    """A lamp at the apex of a uniform, optically thin bicone (half-angle 35 deg): the
+    scattered continuum is F tau (1/4pi) integral over the cones of 3/4 (1 + cos^2 theta),
+    theta between the radial direction and the line of sight, so 1.31 times the isotropic
+    value face-on and less towards edge-on; the fluorescent line is isotropic,
+    F tau yield Omega / 4pi, and gets its own layers."""
+    n0, r_in, r_out, half, yld = 1e11, 0.05, 1.0, 35.0, 0.3
+    tau = NE_PER_H * n0 * SIGMA_T * (r_out - r_in) * RSUN_CM
+    c, i = np.cos(np.deg2rad(half)), np.deg2rad(inclination)
+    omega = 4 * np.pi * (1 - c)  # both cones
+    # integral over the cones of (r.n)^2, averaged over azimuth: mu^2 cos^2 i + (1 - mu^2) sin^2 i / 2
+    mu2 = 4 * np.pi * ((1 - c**3) / 3 * np.cos(i) ** 2
+                       + ((1 - c) - (1 - c**3) / 3) * np.sin(i) ** 2 / 2)
+    cont = tau * 0.75 * (omega + mu2) / (4 * np.pi)
+    line = tau * yld * omega / (4 * np.pi)
+    cone = BiCone(name="cone", r_in=r_in, r_out=r_out, half_angle=half, n0=n0, index=0.0,
+                  lines=[{"e0": 6.4, "sigma": 0.01, "yield": yld}])
+    system = System3D(name="s", length_unit="Rsun", inclination=inclination,
+                      lamps=[Lamp(name="lamp", spectrum=LAMP)], volumes=[cone], extent=1.05)
+    m = _render(system, xm.RegularGrid(nx=64, ny=64, scale=2.2 * UAS_PER_RSUN / 64))
+    ref = build_spectrum(LAMP, xm.energy_grid()).photon_flux()
+    f_line = _flux(m, "s_cone_lines")
+    f_cont = _flux(m, "s_cone") - f_line
+    assert f_cont / ref == pytest.approx(cont, rel=0.02)
+    assert f_line / ref == pytest.approx(line, rel=0.02)
+    assert abs(cont / (tau * omega / (4 * np.pi)) - 1) > 0.1  # not the isotropic answer
 
 def test_incident_column_is_added_to_the_scattered_light():
     """Lamp inside a neutral absorbing shell (0.2-0.3 R), scattering shell outside
