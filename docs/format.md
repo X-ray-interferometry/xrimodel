@@ -1,123 +1,225 @@
 # xrimodel file format 0.1 (extended SIMPUT)
 
-An xrimodel file is a valid [SIMPUT 1.1](https://hea-www.harvard.edu/heasarc/formats/simput-1.1.0.pdf)
-FITS file. Every layer of a model is one `SRC_CAT` row. Layers SIMPUT cannot express carry a
-separable approximation in the standard columns, so SIMPUT-only tools (e.g. SIXTE) still get
-the right total flux, spectrum and band image. The exact layer is stored in an extension named
-in the extra `LAYER` column, which those tools ignore.
+This page specifies the file that `xm.write_model` writes and `xm.read_model` reads. It is
+for people writing their own readers or writers. To build and sample models in Python, see
+[models.md](models.md) instead.
+
+## Overview
+
+An xrimodel file is a valid
+[SIMPUT 1.1](https://hea-www.harvard.edu/heasarc/formats/simput-1.1.0.pdf) FITS file. Each
+layer of a model is one row of the source catalogue, `SRC_CAT`.
+
+Some layers hold more than SIMPUT can express, such as a different spectrum in every pixel.
+For these, the standard columns hold an approximation that is a product of one spectrum and
+one image. SIMPUT-only tools, such as SIXTE, read that approximation and still get the
+right total flux, spectrum and band image. The exact layer is stored in an extension named
+in the extra column `LAYER`, which those tools ignore.
 
 ## Conventions
 
-| Quantity | Unit / convention |
+| Quantity | Unit or convention |
 | --- | --- |
-| Sky offsets | uas on the tangent plane at `REFRA`/`REFDEC` (primary header); x East, y North |
+| Sky offsets | uas, on the tangent plane at `REFRA`, `REFDEC` (primary header); x East, y North |
 | Energies | keV |
 | Times | s since `MJDREF` (TT); `TIMEZERO = 0` |
 | Flux density | photon s^-1 cm^-2 keV^-1 |
-| Per-pixel flux (`NORM`) | photon s^-1 cm^-2 integrated over the pixel, time-averaged |
+| Flux of a pixel (`NORM`) | photon s^-1 cm^-2, integrated over the pixel and averaged over time |
 
-A float64 RA in degrees only resolves ~0.2 uas, so photon lists and point sources also store
-their offsets (`X_OFF`, `Y_OFF`, uas) and readers should prefer them.
+A float64 right ascension in degrees resolves only about 0.2 uas. Photon lists and point
+sources therefore also store their offsets, `X_OFF` and `Y_OFF` in uas, and readers should
+use those.
 
 ## Primary header
 
-`XRIFMT` (format version), `XRIMODEL` (writer version), `REFRA`, `REFDEC` (deg), `MJDREF`.
+| Keyword | Meaning |
+| --- | --- |
+| `XRIFMT` | version of this format |
+| `XRIMODEL` | version of xrimodel that wrote the file |
+| `REFRA`, `REFDEC` | reference position, the tangent point of the sky offsets (deg) |
+| `MJDREF` | time origin (MJD, TT) |
 
 ## SRC_CAT
 
-The standard SIMPUT columns, plus:
+`SRC_CAT` has the standard SIMPUT columns, plus these:
 
 | Column | Meaning |
 | --- | --- |
-| `LAYTYPE` | `separable`, `specmap`, `speccube` or `photons` |
-| `LAYER` | EXTNAME of the exact layer extension (empty for plain separable layers) |
-| `X_OFF`, `Y_OFF` | uas offsets of point sources / centroids |
+| `LAYTYPE` | the layer's type: `separable`, `specmap`, `speccube` or `photons` |
+| `LAYER` | EXTNAME of the extension that holds the exact layer; empty for plain separable layers |
+| `X_OFF`, `Y_OFF` | offset of a point source or of the layer's centroid (uas) |
 
-`FLUX` always equals the energy flux of the row's `SPECTRUM` between `E_MIN` and `E_MAX`, so the
-SIMPUT renormalisation is a no-op. For `specmap` and `speccube` rows, `SPECTRUM` is the
-pixel-summed observed spectrum and `IMAGE` is the band image (regular grids only; for adaptive
-grids `IMAGE` is `NULL` and RA/DEC is the flux centroid). `TIMING` points at the layer's driver.
+The standard columns are filled as follows:
+
+* `FLUX` equals the energy flux of the row's `SPECTRUM` between `E_MIN` and `E_MAX`, so
+  SIMPUT's renormalisation changes nothing.
+* For `specmap` and `speccube` rows, `SPECTRUM` is the observed spectrum summed over pixels,
+  and `IMAGE` is the band image.
+* On an adaptive grid, `IMAGE` is `NULL`, and `RA`, `DEC` give the flux centroid.
+* `TIMING` points at the layer's driver.
 
 ## SPECTRUM
 
-One row per spectrum: `NAME`, `ENERGY` (bin centres), `FLUXDENSITY`, and `E_EDGES` (n+1 bin
-edges, keV). With `E_EDGES` present the spectrum is piecewise constant in each bin. Templates
-of a SpecMap layer are rows named `<layer>:T<k>`, normalised to unit photon flux.
+Each row of `SPECTRUM` is one spectrum:
+
+| Column | Meaning | Units |
+| --- | --- | --- |
+| `NAME` | the spectrum's name | |
+| `ENERGY` | bin centres | keV |
+| `FLUXDENSITY` | flux density in each bin | photon s^-1 cm^-2 keV^-1 |
+| `E_EDGES` | the n+1 bin edges | keV |
+
+With `E_EDGES`, the spectrum is constant within each bin. The templates of a SpecMap layer
+are rows named `<layer>:T<k>`, each normalised to a photon flux of 1.
 
 ## Drivers (TIMING)
 
-* `LC_<name>`: SIMPUT `LIGHTCURVE` (`TIME` or `PHASE` + `FLUX`, `PERIODIC`, `PERIOD`, `PHASE0`,
-  `DPERIOD`), linearly interpolated, mean ~1.
-* `PSD_<name>`: SIMPUT `POWSPEC` (`FREQUENCY` Hz, `POWER` fractional rms^2/Hz) plus `SEED`,
-  `XFORM` (`exponential` = log-normal, default, or `linear`), optional `DT` (default
-  1/(8 f_max)) and optional `SPANSTRT`/`SPANSTOP`. Realised with Timmer & Koenig at sampling
-  time. With a span, the realisation covers exactly that interval, so every sampling window
-  inside it sees the same light curve; without one, each sampling call realises the driver
-  once over the union of what its layers need. All layers sharing a driver always see one
-  realisation, so delayed layers stay coherent with it.
+A driver is a light curve that scales the flux of the layers that point to it. Each driver
+extension carries its name in `DRVNAME`, and several layers can share one driver.
 
-Each driver extension carries `DRVNAME`. Several layers can share one driver.
+### `LC_<name>`: a tabulated light curve
+
+A SIMPUT `LIGHTCURVE` extension:
+
+* columns `TIME` (s) or `PHASE`, and `FLUX`, with a mean of about 1;
+* keywords `PERIODIC`, `PERIOD` (s), `PHASE0`, and `DPERIOD`, the period's derivatives.
+
+The flux is linearly interpolated between rows.
+
+### `PSD_<name>`: a light curve from a power spectrum
+
+A SIMPUT `POWSPEC` extension, with columns `FREQUENCY` (Hz) and `POWER`
+(fractional rms^2 Hz^-1), and these keywords:
+
+| Keyword | Meaning | Default |
+| --- | --- | --- |
+| `SEED` | random seed of the realisation | 0 |
+| `XFORM` | `exponential`, which makes the flux log-normal, or `linear` | `exponential` |
+| `DT` | time step of the realisation (s) | 1 / (8 f_max) |
+| `SPANSTRT`, `SPANSTOP` | a fixed interval for the realisation (s) | none |
+
+A reader realises the light curve when it samples photons, with the method of
+[Timmer & Koenig (1995)](https://ui.adsabs.harvard.edu/abs/1995A%26A...300..707T).
+
+* **With a span**, the realisation covers exactly that interval. Every sampling window
+  inside it then sees the same light curve.
+* **Without a span**, each sampling call realises the driver once, over all the time its
+  layers need.
+
+All layers that share a driver must see one realisation, so that delayed layers stay
+coherent with it.
 
 ## SPECMAP (`SMAP_<layer>`)
 
-Rest-frame templates plus per-pixel planes:
+A SpecMap layer stores rest-frame spectral templates, plus maps that say how each pixel
+uses them:
 
-| Plane | Meaning | Default |
-| --- | --- | --- |
-| `NORM` | photon flux per pixel before absorption | required |
-| `G` | energy shift, E_obs = G E_rest (Doppler x gravitational) | 1 |
-| `DELAY` | light-travel delay relative to the driver (s) | 0 |
-| `SIGMA` | fractional Gaussian broadening (unresolved velocity spread in the pixel) | 0 |
-| `NH` | absorbing column along the line of sight (cm^-2) | 0 |
-| `TIDX` | which template (0-based) | 0 |
-| `NE` | electron column along the line of sight (cm^-2): Klein-Nishina scattering out of the beam | 0 |
+| Plane | Meaning | Units | Default |
+| --- | --- | --- | --- |
+| `NORM` | photon flux of the pixel, before absorption | photon s^-1 cm^-2 | required |
+| `G` | energy shift: E_obs = `G` E_rest, from Doppler and gravitational shifts | dimensionless | 1 |
+| `DELAY` | light-travel delay after the driver | s | 0 |
+| `SIGMA` | fractional Gaussian broadening, from unresolved motion within the pixel | dimensionless | 0 |
+| `NH` | column of absorbing gas along the line of sight | cm^-2 | 0 |
+| `TIDX` | which template the pixel uses (0-based) | | 0 |
+| `NE` | column of all electrons along the line of sight, which scatter photons out of the beam (Klein-Nishina) | cm^-2 | 0 |
 
-Regular grid: a 3-D image (plane, y, x) with a TAN WCS on axes 1-2 and `PLANEn` keywords.
-Adaptive grid: a BINTABLE with `NUNIQ` and one column per plane. Each layer has its own grid:
-layers of one scene may cover different windows of the same pixels (or different leaves of
-the same quadtree), each only where it has light. Header: `NTEMPL`, `TEMPLk`,
-`ABSMODEL` (`powerlaw-approx` or `tbabs`).
+`NH` counts only gas that absorbs: neutral or weakly ionised gas. `NE` counts all electrons
+in front of the pixel, so Compton-thick and ionised columns also lose photons to
+scattering. Files without an `NE` plane are read with `NE` = 0.
 
-Optional per-pixel delay distribution (`SDLY_<layer>`, named by the SPECMAP header keyword
-`DELAYQ`): the delays below which k/K of each pixel's flux arrives, k = 0..K (`NSEGMENT` = K),
-stored minus `DELAY`, with the flux spread evenly in delay between neighbouring values (K
-equal-flux segments). Regular grid: a losslessly tile-compressed (GZIP_2, unquantised) float32
-image (K+1, y, x); adaptive grid: a BINTABLE with a vector column `DELAYQ` in the order of the
-SPECMAP rows. Without it a pixel's light has the single delay `DELAY`; with it, `DELAY` is
-the flux-weighted mean delay and sampling uses the distribution.
+How the maps are stored depends on the grid:
 
-A photon from pixel p: arrival time t with rate NORM_p x area x D(t - DELAY_p) (or D
-averaged over the pixel's delay distribution); E_rest drawn
-from template TIDX_p; E = G_p E_rest (1 + SIGMA_p N(0,1)); kept with probability
-exp(-NH_p sigma(E) - NE_p sigma_KN(E)). `NH` counts only gas that absorbs (neutral or
-weakly ionised), `NE` all electrons in front, so Compton-thick and ionised columns lose
-photons to scattering too. Files without an `NE` plane read with NE = 0.
+* **Regular grid**: a 3-D image (plane, y, x), with a TAN WCS on axes 1 and 2 and
+  `PLANEn` keywords naming the planes.
+* **Adaptive grid**: a BINTABLE with a `NUNIQ` column for the cells and one column per
+  plane.
 
-## SPECCUBE (`SCUBE_<layer>` + `SCEB_<layer>`)
+The header also holds `NTEMPL`, the number of templates; `TEMPLk`, their names; and
+`ABSMODEL`, the absorption cross-section (`powerlaw-approx` or `tbabs`).
 
-Flux density per pixel and energy bin. Regular grid: tile-compressed (GZIP_2) int16 image
-(E, y, x), log-quantised: value = 10^(`LOGZERO` + (q + 32767) `LOGSTEP`), q = `QZERO` (-32768)
-meaning 0; ten decades below the maximum, relative error < 2e-4. Adaptive grid: BINTABLE
-`NUNIQ` + vector `FLUX`. Energy bins in `SCEB_<layer>` (`E_MIN`, `E_MAX`).
+Each layer has its own grid. Layers of one scene may cover different windows of the same
+pixels, or different cells of the same quadtree, each only where it has light.
+
+### Delay distributions (`SDLY_<layer>`)
+
+A pixel's light can arrive with a spread of delays. A SpecMap layer can store that spread
+in an optional extension, named by the SPECMAP header keyword `DELAYQ`.
+
+The extension holds, for each pixel, the delays by which k/K of its flux has arrived, for
+k = 0, ..., K. `NSEGMENT` gives K. The flux is spread evenly in delay between neighbouring
+values, so the pixel's light falls into K segments of equal flux. Values are stored minus
+`DELAY`.
+
+* **Regular grid**: a float32 image (K+1, y, x), tile-compressed without loss (GZIP_2,
+  not quantised).
+* **Adaptive grid**: a BINTABLE with a vector column `DELAYQ`, in the order of the SPECMAP
+  rows.
+
+Without this extension, all of a pixel's light has the single delay `DELAY`. With it,
+`DELAY` is the flux-weighted mean delay, and sampling uses the distribution.
+
+### Sampling a SpecMap layer
+
+A photon from pixel p is drawn as follows:
+
+1. Its arrival time t follows the rate `NORM`_p x area x D(t - `DELAY`_p), where D is the
+   driver's light curve. With a delay distribution, D is averaged over the pixel's delays.
+2. Its rest-frame energy E_rest is drawn from template `TIDX`_p.
+3. Its observed energy is E = `G`_p E_rest (1 + `SIGMA`_p N(0, 1)), with N(0, 1) a
+   standard normal deviate.
+4. It is kept with probability exp(-`NH`_p sigma(E) - `NE`_p sigma_KN(E)). Here sigma(E)
+   is the absorption cross-section per hydrogen atom, and sigma_KN(E) the Klein-Nishina
+   cross-section per electron.
+
+## SPECCUBE (`SCUBE_<layer>` and `SCEB_<layer>`)
+
+A SpecCube layer stores the flux density of every pixel in every energy bin.
+
+* **Regular grid**: a tile-compressed (GZIP_2) int16 image (E, y, x), quantised in log
+  flux. A stored value q stands for 10^(`LOGZERO` + (q + 32767) `LOGSTEP`), and q =
+  `QZERO` (-32768) stands for 0. This covers ten decades below the maximum, with a relative
+  error below 2e-4.
+* **Adaptive grid**: a BINTABLE with columns `NUNIQ` and a vector `FLUX`.
+
+The energy bins are in `SCEB_<layer>`, as columns `E_MIN` and `E_MAX` (keV).
 
 ## PHOTONS (`PHL_<layer>`)
 
-SIMPUT `PHOTONS` (`TIME`, `RA`, `DEC`, `ENERGY`) plus `X_OFF`, `Y_OFF`, and header `AREA` (cm^2),
-`TSTART`, `TSTOP`. Sampling a smaller area thins the list; a larger one is an error.
+A photon layer is a SIMPUT `PHOTONS` extension, with columns `TIME`, `RA`, `DEC` and
+`ENERGY`, plus `X_OFF` and `Y_OFF` (uas). Its header gives:
+
+| Keyword | Meaning |
+| --- | --- |
+| `AREA` | collecting area the photons were drawn for (cm^2) |
+| `TSTART`, `TSTOP` | time interval the photons cover (s) |
+
+Sampling a photon layer for a smaller area thins the list at random. Sampling it for a
+larger area is an error.
 
 ## Adaptive grids (QTGRID)
 
-Tables on an adaptive grid carry `GRIDTYPE = 'QUADTREE'`, `HDUCLAS2 = 'QTGRID'`, `QTROOT` (root
-side, uas), `GRIDX0`, `GRIDY0` (root centre). Leaf ids: `NUNIQ = 4 * 4^level + morton(ix, iy)`
-with ix East, iy North, cell side `QTROOT / 2^level`. Separable layers on adaptive grids use a
-`QIMG_<layer>` table (`NUNIQ`, `WEIGHT`).
+An adaptive grid is a quadtree: a square root cell, split recursively into four. Tables on
+an adaptive grid carry these header keywords:
+
+| Keyword | Meaning |
+| --- | --- |
+| `GRIDTYPE` | `'QUADTREE'` |
+| `HDUCLAS2` | `'QTGRID'` |
+| `QTROOT` | side of the root cell (uas) |
+| `GRIDX0`, `GRIDY0` | centre of the root cell (uas) |
+
+Each cell has the id `NUNIQ` = 4 x 4^level + morton(ix, iy), where ix counts East, iy
+counts North, and the cell's side is `QTROOT` / 2^level. Separable layers on an adaptive
+grid store their image in a `QIMG_<layer>` table, with columns `NUNIQ` and `WEIGHT`.
 
 ## MODELSPEC
 
-A uint8 image holding the UTF-8 JSON scene description that produced the file;
-`xrimodel.engine.Scene.from_spec` rebuilds the scene from it.
+`MODELSPEC` is a uint8 image holding, as UTF-8 JSON, the description of the scene that
+produced the file. `xrimodel.engine.Scene.from_spec` rebuilds the scene from it.
 
 ## Not yet in 0.1
 
-Per-epoch layers for geometric time evolution (orbits, eclipses): planned as a `LIGHTCURVE`
-whose rows reference one layer set per epoch/phase, interpolated by the sampler.
+Layers that change with geometry over time, such as an orbit or an eclipse, are not yet
+part of the format. They are planned as a `LIGHTCURVE` whose rows each point to the set of
+layers for one epoch or phase, interpolated by the sampler.
