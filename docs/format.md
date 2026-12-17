@@ -217,9 +217,3 @@ grid store their image in a `QIMG_<layer>` table, with columns `NUNIQ` and `WEIG
 
 `MODELSPEC` is a uint8 image holding, as UTF-8 JSON, the description of the scene that
 produced the file. `xrimodel.engine.Scene.from_spec` rebuilds the scene from it.
-
-## Not yet in 0.1
-
-Layers that change with geometry over time, such as an orbit or an eclipse, are not yet
-part of the format. They are planned as a `LIGHTCURVE` whose rows each point to the set of
-layers for one epoch or phase, interpolated by the sampler.

@@ -78,7 +78,8 @@
 1. **Per-epoch layers** for geometric time evolution (orbits, eclipses, precession). A
    `System3D` renders one epoch, so an orbit is now several separate models
    (`XRBinary(phase=...)`, `KeplerOrbit`); per-epoch layers would let one model hold them
-   all, interpolated by the sampler.
+   all, interpolated by the sampler. In the file, a `LIGHTCURVE` table would have one row
+   per epoch or phase, each pointing to that epoch's layers.
 2. **Binaries over the orbit**: `XRBinary` and `KeplerOrbit` scenes written as per-epoch
    layers (ephemeris, eclipses, phase-dependent Doppler, absorption and irradiation
    delays). Needs 1.
