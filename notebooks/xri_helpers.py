@@ -5,7 +5,7 @@ them so the notebooks keep their ``import xri_helpers as xri``; without XRISALIS
 a version before ``recipes``) the import fails and the notebooks skip their XRISALIS cells.
 """
 
-from xrisalis.recipes import *
+from xrisalis.recipes import *  # noqa: F403 (re-exported for the notebooks)
 from xrisalis.recipes import bundled as _bundled
 
 _setup = _bundled()

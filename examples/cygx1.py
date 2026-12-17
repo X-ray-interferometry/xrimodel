@@ -62,7 +62,8 @@ def band_image(lo, hi, layers):
     return g.to_image(tot) / pix_sr  # photons/s/cm2/sr
 broad = band_image(0.5, 10.0, ext_layers)
 fe = band_image(6.3, 6.5, ext_layers)
-w = sum(L.maps["NORM"] for L in ext_layers); wd = sum(L.maps["NORM"] * L.maps["DELAY"] for L in ext_layers)
+w = sum(L.maps["NORM"] for L in ext_layers)
+wd = sum(L.maps["NORM"] * L.maps["DELAY"] for L in ext_layers)
 delay = g.to_image(np.where(w > 0, wd / np.where(w > 0, w, 1), np.nan))
 fig, ax = plt.subplots(1, 4, figsize=(19, 4.2), gridspec_kw={"width_ratios": [1, 1, 1, 1.1]})
 for a_, img, lab, kw in [(ax[0], broad, "0.5-10 keV (ph s$^{-1}$ cm$^{-2}$ sr$^{-1}$)", {}),
@@ -73,12 +74,18 @@ for a_, img, lab, kw in [(ax[0], broad, "0.5-10 keV (ph s$^{-1}$ cm$^{-2}$ sr$^{
     im = a_.imshow(img, origin="lower", extent=ext, norm=norm, cmap=kw.get("cmap", "magma"))
     a_.plot(0, 0, "+", color="c", ms=10, mew=1.5)
     fig.colorbar(im, ax=a_, label=lab, fraction=0.046)
-    a_.set_xlabel("East offset (µas)"); a_.set_ylabel("North offset (µas)")
+    a_.set_xlabel("East offset (µas)")
+    a_.set_ylabel("North offset (µas)")
 e = xm.energy_grid(0.5, 10.0, 0.02)
 for L in m.layers:
     s, _ = xm.specmap_projection(L, edges=e)
-    a3 = ax[3]; a3.step(s.centres, s.values * s.centres**2, where="mid", label=L.name.split("_", 1)[1])
-ax[3].set_xscale("log"); ax[3].set_yscale("log"); ax[3].set_ylim(1e-5, 30)
-ax[3].set_xlabel("Energy (keV)"); ax[3].set_ylabel("E$^2$ N(E) (keV ph s$^{-1}$ cm$^{-2}$ keV$^{-1}$)")
+    a3 = ax[3]
+    a3.step(s.centres, s.values * s.centres**2, where="mid", label=L.name.split("_", 1)[1])
+ax[3].set_xscale("log")
+ax[3].set_yscale("log")
+ax[3].set_ylim(1e-5, 30)
+ax[3].set_xlabel("Energy (keV)")
+ax[3].set_ylabel("E$^2$ N(E) (keV ph s$^{-1}$ cm$^{-2}$ keV$^{-1}$)")
 ax[3].legend(frameon=False, fontsize=9)
-fig.tight_layout(); fig.savefig(here / "cygx1_phase0.50.png", dpi=110)
+fig.tight_layout()
+fig.savefig(here / "cygx1_phase0.50.png", dpi=110)

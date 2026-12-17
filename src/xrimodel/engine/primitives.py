@@ -520,7 +520,9 @@ class BetaWind(_Volume):
             w, r, _, v = profile(p)
             return v0 + (w / jnp.maximum(r, 1.0)[..., None]) * v[..., None]
 
-        density = lambda p: profile(p)[2]
+        def density(p):
+            return profile(p)[2]
+
         n_ref = float(profile(c[None] + jnp.asarray([[2 * R, 0.0, 0.0]]), focused=False)[2][0])
         ext = self.extent * L
         return self._built(
