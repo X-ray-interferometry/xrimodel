@@ -202,6 +202,33 @@ def test_cropped_layers_hold_the_same_light():
         assert np.array_equal(back.delay_quantiles[lit], b.delay_quantiles[lit]), a.name
 
 
+def test_equi_angular_samples_follow_an_off_centre_lamp():
+    """With few samples along each ray, samples evenly spaced in the angle seen from a lamp
+    away from the gas's centre (n_angular) bring the scattered image closer to a
+    well-sampled one."""
+    grid = xm.RegularGrid(nx=24, ny=24, scale=2.2 * UAS_PER_RSUN / 24)
+
+    def image(nc, nf, na):
+        sysm = System3D(
+            name="s", length_unit="Rsun", inclination=90.0,
+            lamps=[Lamp(name="lamp", spectrum=LAMP, position=(0.0, 0.6, 0.0))],
+            volumes=[Shell(name="gas", r_in=0.01, r_out=1.0, n0=1e10, absorption="none",
+                           n_fine=nf)],
+            extent=1.05, n_coarse=nc, n_angular=na, supersample_max=None, delay_bins=0,
+            chunk=64)
+        return sum(L.on_grid(grid).maps["NORM"] for L in _render(sysm, grid).layers
+                   if L.name.startswith("s_gas"))
+
+    ref = image(512, 256, 256)
+    lit = ref > 1e-3 * ref.max()
+
+    def err(f):
+        return np.quantile(np.abs(f[lit] / ref[lit] - 1), 0.9)
+
+    plain, angular = err(image(16, 12, 0)), err(image(16, 12, 16))
+    assert angular < 0.7 * plain, (plain, angular)
+
+
 def test_delay_distributions_are_converted_when_first_read(monkeypatch):
     """A render keeps its volumes' delay histograms; the first read of a layer's
     delay_quantiles converts every column bin of its volume at once, and copies, pickles

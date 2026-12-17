@@ -118,7 +118,8 @@ class XRBinary:
     supersample_max: int | None = 4  # see System3D: more rays where the image needs them
     refine_tol: float = 0.05
     refine_dg: float = 1e-4
-    n_steps: int = 128  # coarse samples along each ray
+    n_steps: int = 128  # coarse samples along each ray (as System3D.n_coarse)
+    n_angular: int = 48  # equi-angular samples about each illuminator (as System3D)
     n_fine: int = 96  # wind samples on each side of the donor, clustered at its surface
     n_body: int = 96  # samples across the donor's bounding sphere when finding its surface
     n_disc: int = 1024  # samples across the disc's slab when finding its surface
@@ -255,6 +256,7 @@ class XRBinary:
             volumes=volumes,
             # without the wind the scene's own bounds set the rays' length
             extent=self.wind_extent * a if self.wind else None, n_coarse=self.n_steps,
+            n_angular=self.n_angular,
             nh_bins=self.wind_nh_bins,
             absorb_illumination=self.absorb_illumination, column_grid=self.column_grid,
             supersample=self.supersample, supersample_max=self.supersample_max,

@@ -11,9 +11,10 @@ rotation about +z runs counterclockwise on the sky.
 What the renderer does, per sky ray (sub-pixel samples of the scene's grid):
 
 * finds the front-most body surface; everything behind it is hidden;
-* samples the volumes in front of it (coarse samples along the whole ray plus fine
-  samples per volume, clustered towards its dense part), giving the absorbing column in
-  front of every emitter;
+* samples the volumes in front of it (coarse samples along the whole ray, samples
+  evenly spaced in the angle seen from each illuminator, which follow the 1/r^2 of its
+  light, and fine samples per volume, clustered towards its dense part), giving the
+  absorbing column in front of every emitter;
 * electron-scatters (and line-reprocesses) the light of every illuminator off every
   volume, with the illuminator's photon flux, light-travel delay, Doppler shift and the
   column and shadows between illuminator and gas; the scattered continuum follows the
@@ -192,7 +193,10 @@ class System3D:
     bodies: list = field(default_factory=list)
     volumes: list = field(default_factory=list)
     extent: float | None = None  # half-length of the rays (length units); default: bounds
-    n_coarse: int = 128
+    n_coarse: int = 128  # samples evenly spaced along each whole ray
+    # samples along each ray evenly spaced in the angle seen from each illuminator group
+    # (equi-angular: their density follows its 1/r^2)
+    n_angular: int = 48
     # cm^-2, lower edges of the column bins (half a decade: a bin's columns must not span
     # much more, or its soft X-rays come out too faint or too bright)
     nh_bins: tuple = (0.0, 3e20, 1e21, 3e21, 1e22, 3e22, 1e23, 3e23)
@@ -512,6 +516,9 @@ class System3D:
             return out
 
         n_c = self.n_coarse
+        n_ang = int(self.n_angular)
+        # each illuminator group's photon-weighted centre: equi-angular samples about it
+        ill_centres = [np.sum(g["pos"] * g["nph"][:, None], 0) / np.sum(g["nph"]) for g in groups]
 
         def dl(bl, k):
             """Doppler factor of an illuminator moving at bl (units of c) towards k."""
@@ -566,6 +573,17 @@ class System3D:
                 s_bwd = anchor[:, None] - jnp.where(on_body, 0.0, anchor - (s_c - half))[:, None] \
                     * t2[None, :]
                 parts += [s_fwd, s_bwd, anchor[:, None]]
+            if n_ang:
+                # equi-angular samples (Kulla & Fajardo 2012): uniform in the angle seen
+                # from the illuminator, so their density along the ray follows its 1/r^2
+                u_ang = (jnp.arange(n_ang) + 0.5) / n_ang
+                for gc in ill_centres:
+                    d_c = gc - p0
+                    s_l = d_c @ n
+                    h_l = jnp.sqrt(jnp.maximum(jnp.sum(d_c * d_c, -1) - s_l**2, (1e-9 * S) ** 2))
+                    th_a, th_b = jnp.arctan((-S - s_l) / h_l), jnp.arctan((S - s_l) / h_l)
+                    th = th_a[:, None] + (th_b - th_a)[:, None] * u_ang[None, :]
+                    parts.append(s_l[:, None] + h_l[:, None] * jnp.tan(th))
             s_all = -jnp.sort(-jnp.clip(jnp.concatenate(parts, 1), -S, S), 1)
             ds = 0.5 * (jnp.concatenate([s_all[:, :1], s_all[:, :-1]], 1)
                         - jnp.concatenate([s_all[:, 1:], s_all[:, -1:]], 1))
