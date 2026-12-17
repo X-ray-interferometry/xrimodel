@@ -122,7 +122,8 @@ class XRBinary:
     n_fine: int = 96  # wind samples on each side of the donor, clustered at its surface
     n_body: int = 96  # samples across the donor's bounding sphere when finding its surface
     n_disc: int = 1024  # samples across the disc's slab when finding its surface
-    wind_nh_bins: tuple = (0.0, 1e21, 1e22, 1e23)  # cm^-2, lower edges of the wind layers
+    # cm^-2, lower edges of the wind layers (as System3D.nh_bins)
+    wind_nh_bins: tuple = (0.0, 3e20, 1e21, 3e21, 1e22, 3e22, 1e23, 3e23)
     column_grid: tuple = (48, 96, 128)
     chunk: int = 4096
 

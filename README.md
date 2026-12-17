@@ -97,6 +97,12 @@ the smallest features.
 Shadows and the absorbing column between each illuminator and every emitter come from a
 precomputed grid around the illuminator; those columns are added to the emitter's NH
 (absorbing gas) and NE (all electrons: Klein-Nishina scattering out of the line of sight).
+Gas is split into layers by that column, in bins half a decade wide (`nh_bins`). A pixel
+sees gas at many columns, so each bin's NH is the column that gives its light's mean
+transmission where the bin's columns reach one absorption depth, not the mean column,
+which would make soft X-rays too faint wherever columns vary. Against 61 narrow bins, the
+AGN example's soft bands are within ~6% (the mean column over decade-wide bins was off by
+up to 53%).
 Every emitter carries Doppler factors (including the lamps' own motion), light-travel
 delays and columns, and reprocessed layers follow their illuminator's driver.
 
@@ -112,7 +118,7 @@ agn = System3D(name="agn", length_unit="pc", inclination=50.0, node_pa=30.0,
 scene = Scene(ra=182.64, dec=39.41, distance_pc=15e6,
               grid=xm.RegularGrid(nx=200, ny=200, scale=220.0))
 scene.add(agn)
-model = scene.render()   # layers agn_corona, agn_torus, agn_cones0..3
+model = scene.render()   # layers agn_corona, agn_torus, agn_cones<k> (one per column bin)
 ```
 
 `examples/agn.py` adds a clumpy broad-line region and plots the images. Scattered light
@@ -138,7 +144,7 @@ from xrimodel.engine import Scene, XRBinary
 scene = Scene(ra=299.590315, dec=35.201604, distance_pc=2220.0,
               grid=xm.RegularGrid(nx=320, ny=320, scale=1.0))
 scene.add(XRBinary("cygx1", {"kind": "powerlaw", "gamma": 1.7, "norm": 2.0}, phase=0.5))
-model = scene.render()   # layers: cygx1_corona, _disc_bb, _star, _disc, _wind0.._wind3
+model = scene.render()   # layers: cygx1_corona, _disc_bb, _star, _disc, _wind<k>
 ```
 
 The wind is split into layers by the absorbing column in front of the emission, so each

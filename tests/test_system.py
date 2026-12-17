@@ -145,6 +145,34 @@ def test_incident_column_is_added_to_the_scattered_light():
     assert wnh[sel].sum() / w[sel].sum() == pytest.approx(3e22, rel=0.03)
 
 
+def test_column_bins_keep_the_soft_x_ray_transmission():
+    """Lamp inside a neutral absorbing shell (0.2-0.3 R), scattering shell outside: in
+    front of the lamp the scattered light has passed the absorber once (3e22), behind it
+    up to three times (9e22), so the columns of a pixel near the centre span a factor of
+    three: at 1.5-3 keV one to four absorption depths. Against 61 narrow bins, absorbing
+    each default bin by its mean column made that light 12-33% too faint; with each bin's
+    transmission it is within 5% above 2 keV and 15% at 1.5-2 keV, where the two ends of
+    the spread differ by four depths."""
+    n1 = 3e22 / (0.1 * RSUN_CM)
+    fine = (0.0, *np.geomspace(1e19, 1e25, 60))
+    flux = []
+    for bins in (System3D.nh_bins, fine):
+        system = System3D(
+            name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+            volumes=[Shell(name="abs", r_in=0.2, r_out=0.3, n0=n1, scatter=0.0),
+                     Shell(name="sc", r_in=0.5, r_out=1.0, n0=1e9, absorption="none")],
+            extent=1.05, nh_bins=bins, delay_bins=0)
+        grid = xm.RegularGrid(nx=32, ny=32, scale=2.2 * UAS_PER_RSUN / 32)
+        m = _render(system, grid)
+        layers = [L for L in m.layers if L.name.startswith("s_sc")]
+        x, y = grid.centres()
+        inner = np.hypot(x, y) < 0.18 * UAS_PER_RSUN  # sight lines through the absorber
+        flux.append([sum(xm.specmap_projection(L, edges=np.linspace(lo, hi, 21))[1][inner].sum()
+                         for L in layers) for lo, hi in ((1.5, 2.0), (2.0, 3.0), (3.0, 6.0))])
+    np.testing.assert_allclose(flux[0][1:], flux[1][1:], rtol=0.05)
+    assert flux[0][0] == pytest.approx(flux[1][0], rel=0.15)
+
+
 @pytest.mark.parametrize("profile", ["uniform", "gaussian"])
 def test_gas_torus_column_to_the_nucleus(profile):
     """Edge-on, the line of sight from the nucleus crosses the tube once along its

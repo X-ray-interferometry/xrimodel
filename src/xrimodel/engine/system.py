@@ -56,7 +56,8 @@ not above ``supersample``) traces every pixel uniformly with ``supersample`` ray
 
 Layers: ``<system>_<lamp>`` (point sources), ``<system>_<body>`` (reflection),
 ``<system>_<volume><k>`` (scattering, split by the column in front of the emission: bin
-k of ``nh_bins``; a volume that both scatters and has lines puts the lines in
+k of ``nh_bins``, whose NH gives the mean transmission of its light where its columns reach
+one absorption depth; a volume that both scatters and has lines puts the lines in
 ``<system>_<volume>_lines<k>``), ``<system>_<body>_emit`` and ``<system>_<volume>_emit<k>`` (own
 emission). With several illuminator groups (lamps, or extended illuminators), reflection
 and scattering layers get the group's name: ``<system>_<body>_<group>``.
@@ -181,7 +182,9 @@ class System3D:
     volumes: list = field(default_factory=list)
     extent: float | None = None  # half-length of the rays (length units); default: bounds
     n_coarse: int = 128
-    nh_bins: tuple = (0.0, 1e21, 1e22, 1e23)  # cm^-2, lower edges of the column bins
+    # cm^-2, lower edges of the column bins (half a decade: a bin's columns must not span
+    # much more, or its soft X-rays come out too faint or too bright)
+    nh_bins: tuple = (0.0, 3e20, 1e21, 3e21, 1e22, 3e22, 1e23, 3e23)
     mu_edges: tuple = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
     absorb_illumination: bool = True
     column_grid: tuple = (48, 96, 128)  # (theta, phi, log r) cells around each illuminator
@@ -424,6 +427,25 @@ class System3D:
         scattering = [float(v.scatter) > 0 or bool(v.lines) for v in vols]
         nh_bins = jnp.asarray(self.nh_bins, dtype=float)
         nb = nh_bins.size
+        # Each column bin keeps its light's mean transmission exp(-sig N) rather than its
+        # mean column, since <exp(-sig N)> >= exp(-sig <N>): the mean column makes soft
+        # X-rays too faint wherever columns vary. The reference cross-section sig puts the
+        # bin's lower edge at one absorption depth, where the bin's spread of columns
+        # starts to matter; NH is the column with that transmission. Stored relative to
+        # the bin's lower edge, so it never underflows.
+        nh_lo = np.asarray(self.nh_bins, float)
+        if nh_lo.size == 1:
+            ref = np.array([1e22])
+        elif nh_lo.size == 2:
+            ref = np.array([nh_lo[1] / 10.0, nh_lo[1]])
+        else:  # the first bin (from 0) as if it started a bin's width below the second
+            ref = np.concatenate([[nh_lo[1] ** 2 / nh_lo[2]], nh_lo[1:]])
+        nh_sig = 1.0 / ref
+
+        def transmission(col):
+            """exp(-sig_k (col - lower edge of k)) of each sample, k its column bin."""
+            kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
+            return jnp.exp(-jnp.asarray(nh_sig)[kb] * (col - nh_bins[kb]))
 
         def binned(w, col, qs):
             """Sum over samples of w * q for each q, per column bin: (R, nb, len(qs))."""
@@ -602,7 +624,8 @@ class System3D:
                             phase = 0.75 * (1.0 + mu_s * mu_s)
                             tau = (dk - jnp.sum(w * n, -1)) / C_CM_S - jnp.dot(pos, n) / C_CM_S
                             col = col_f + col_in
-                            qs = (jnp.ones_like(gw), gw, gw**2, tau, col, ne_f + ne_in)
+                            qs = (jnp.ones_like(gw), gw, gw**2, tau, transmission(col),
+                                  ne_f + ne_in)
                             ws = [ww * boost * (phase if thomson else 1.0)
                                   for boost, thomson in parts]
                             sums = tuple(a + binned(w, col, qs) for a, w in zip(acc[0], ws))
@@ -625,7 +648,7 @@ class System3D:
                     gv = doppler(v.velocity(p), n)
                     ww = jnp.where(front, (jc * gv**2 + jk * gv**3) * ds, 0.0)
                     out[f"vemit:{iv}"] = binned(ww, col_f, (jnp.ones_like(gv), gv, gv**2, tau_o,
-                                                            col_f, ne_f))
+                                                            transmission(col_f), ne_f))
                     if nd:
                         half = 0.5 * ds / C_CM_S
                         inf = jnp.full(R, jnp.inf)
@@ -808,7 +831,9 @@ class System3D:
                 g2 = acc[:, kb, 2] / sf
                 maps = {"NORM": w, "G": gm,
                         "SIGMA": np.where(w > 0, np.sqrt(np.clip(g2 - gm**2, 0, None)) / gm, 0.0),
-                        "DELAY": acc[:, kb, 3] / sf, "NH": self.nh_ism + acc[:, kb, 4] / sf,
+                        "DELAY": acc[:, kb, 3] / sf,
+                        "NH": self.nh_ism + nh_lo[kb] - np.log(np.clip(
+                            np.where(w > 0, acc[:, kb, 4] / sf, 1.0), 1e-300, None)) / nh_sig[kb],
                         "NE": acc[:, kb, 5] / sf}
                 dq = None if delays is None else \
                     quantiles_from_hist(d_lo, d_hi, d_hist[:, kb], self.delay_bins)
