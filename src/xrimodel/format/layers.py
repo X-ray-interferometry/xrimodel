@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .delays import DeferredQuantiles
 from .drivers import Driver
 from .grid import Grid
 from .spectra import Spectrum
@@ -88,13 +89,26 @@ class SpecMapLayer:
         if np.any((tidx < 0) | (tidx >= len(self.templates)) | (tidx != np.round(tidx))):
             raise ValueError("TIDX must index the template list")
         self.maps = full
-        if self.delay_quantiles is not None:
-            q = np.asarray(self.delay_quantiles, float)
-            if q.ndim != 2 or q.shape[0] != self.grid.n or q.shape[1] < 2:
+        q = self.__dict__.get("_dq")
+        if isinstance(q, DeferredQuantiles):
+            if q.n != self.grid.n:
                 raise ValueError(f"delay_quantiles must be ({self.grid.n}, K+1), K >= 1")
-            if np.any(np.diff(q, axis=1) < 0):
-                raise ValueError("delay_quantiles must not decrease along each row")
-            self.delay_quantiles = q
+        elif q is not None:
+            self.__dict__["_dq"] = self._quantiles(q)
+
+    def _quantiles(self, q):
+        """``q`` checked as this layer's delay quantiles."""
+        q = np.asarray(q, float)
+        if q.ndim != 2 or q.shape[0] != self.grid.n or q.shape[1] < 2:
+            raise ValueError(f"delay_quantiles must be ({self.grid.n}, K+1), K >= 1")
+        if np.any(np.diff(q, axis=1) < 0):
+            raise ValueError("delay_quantiles must not decrease along each row")
+        return q
+
+    @property
+    def delay_quantiles_deferred(self) -> bool:
+        """Whether the delay quantiles are still to be computed (on first use)."""
+        return isinstance(self.__dict__.get("_dq"), DeferredQuantiles)
 
     def cropped(self) -> SpecMapLayer:
         """This layer on the smallest part of its grid that holds all its light (a window
@@ -104,10 +118,10 @@ class SpecMapLayer:
         if c is None or c[0].n == self.grid.n:
             return self
         sub, idx = c
-        q = self.delay_quantiles
+        q = self.__dict__.get("_dq")
+        q = q.take(idx) if isinstance(q, DeferredQuantiles) else None if q is None else q[idx]
         return SpecMapLayer(self.name, sub, self.templates, {k: v[idx] for k, v in self.maps.items()},
-                            driver=self.driver, abs_model=self.abs_model,
-                            delay_quantiles=None if q is None else q[idx])
+                            driver=self.driver, abs_model=self.abs_model, delay_quantiles=q)
 
     def on_grid(self, grid) -> SpecMapLayer:
         """This layer on ``grid``, which its own grid is part of (a cropped layer on its
@@ -119,10 +133,16 @@ class SpecMapLayer:
         for p in SPECMAP_PLANES:
             maps[p] = np.full(grid.n, float(SPECMAP_DEFAULTS.get(p, 0.0)))
             maps[p][idx] = self.maps[p]
-        q = self.delay_quantiles
+        q = self.__dict__.get("_dq")
         if q is not None:
-            q, q_part = np.repeat(maps["DELAY"][:, None], q.shape[1], axis=1), q
-            q[idx] = q_part
+            delay = maps["DELAY"]
+
+            def fill(part):
+                full = np.repeat(delay[:, None], part.shape[1], axis=1)
+                full[idx] = part
+                return full
+
+            q = q.map(fill, grid.n) if isinstance(q, DeferredQuantiles) else fill(q)
         return SpecMapLayer(self.name, grid, self.templates, maps, driver=self.driver,
                             abs_model=self.abs_model, delay_quantiles=q)
 
@@ -137,6 +157,23 @@ class SpecMapLayer:
         """Unabsorbed photon flux (absorption is applied when sampling)."""
         return float(self.maps["NORM"].sum())
 
+
+
+
+def _get_delay_quantiles(self):
+    q = self.__dict__.get("_dq")
+    if isinstance(q, DeferredQuantiles):
+        q = self.__dict__["_dq"] = self._quantiles(q())
+    return q
+
+
+def _set_delay_quantiles(self, q):
+    self.__dict__["_dq"] = q
+
+
+# per-pixel delay distribution (npix, K+1) or None; a DeferredQuantiles given for it is
+# computed on first read (the dataclass field keeps the constructor argument)
+SpecMapLayer.delay_quantiles = property(_get_delay_quantiles, _set_delay_quantiles)
 
 @dataclass
 class SpecCubeLayer:

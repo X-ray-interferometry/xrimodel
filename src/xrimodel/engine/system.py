@@ -69,12 +69,17 @@ spread of delays (the near and far sides of a shell span 0 to 2R/c). Volume laye
 that distribution per pixel as ``delay_bins`` equal-flux segments (``delay_quantiles``,
 see :mod:`xrimodel.format.delays`), traced as a histogram of twice as many bins over
 each ray's own delay range: delays never decrease from front to back along a ray, so
-the running sum of the samples' weights is their delay distribution. ``delay_bins=0``
-keeps only the mean delay (``DELAY``). Surfaces keep one delay per pixel.
+the running sum of the samples' weights is their delay distribution. The rays'
+histograms become each pixel's segments when ``delay_quantiles`` is first read (by
+sampling, transfer functions or writing a file), all column bins of a volume at once, so
+renders used only for images and spectra skip it. ``delay_bins=0`` keeps only the mean
+delay (``DELAY``). Surfaces keep one delay per pixel.
 """
 
 from __future__ import annotations
 
+import functools
+import operator
 import warnings
 from dataclasses import asdict, dataclass, field, fields, replace
 from typing import ClassVar
@@ -83,7 +88,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..format.delays import quantiles_from_hist
+from ..format.delays import DeferredQuantiles, quantiles_from_hist
 from ..format.grid import QuadtreeGrid, RegularGrid, decode_uniq, encode_uniq
 from ..format.layers import SpecMapLayer
 from ..format.spectra import Spectrum, gaussian_line, sigma_photoabs
@@ -829,10 +834,19 @@ class System3D:
         def add_layer(lay):
             layers.append(lay.cropped() if self.crop else lay)
 
+        def volume_quantiles(delays, bins):
+            """Delay quantiles of each column bin in ``bins`` from rays' histograms."""
+            d_lo, d_hi, d_hist = pixel_delays(*delays)
+            return {kb: quantiles_from_hist(d_lo, d_hi, d_hist[:, kb], self.delay_bins)
+                    for kb in bins}
+
         def add_volume_layers(acc, base, tmpl, driver, delays=None):
             acc = pix(acc * area[:, None, None])  # (npix, nb, 5)
-            if delays is not None:
-                d_lo, d_hi, d_hist = pixel_delays(*delays)
+            lit = [kb for kb in range(nb) if acc[:, kb, 0].sum() > 0]
+            # the delay distributions are converted when first read (sampling, transfer
+            # functions, files): all bins of the volume at once, sharing the pixel sums
+            shared_q = None if delays is None else \
+                DeferredQuantiles(functools.partial(volume_quantiles, delays, lit), npix)
             for kb in range(nb):
                 w = acc[:, kb, 0]
                 if w.sum() <= 0:
@@ -846,8 +860,8 @@ class System3D:
                         "NH": self.nh_ism + nh_lo[kb] - np.log(np.clip(
                             np.where(w > 0, acc[:, kb, 4] / sf, 1.0), 1e-300, None)) / nh_sig[kb],
                         "NE": acc[:, kb, 5] / sf}
-                dq = None if delays is None else \
-                    quantiles_from_hist(d_lo, d_hi, d_hist[:, kb], self.delay_bins)
+                dq = None if shared_q is None else \
+                    shared_q.map(operator.itemgetter(kb), npix)
                 add_layer(SpecMapLayer(f"{base}{kb}", scene.grid, [tmpl], maps,
                                        driver=driver, delay_quantiles=dq))
 

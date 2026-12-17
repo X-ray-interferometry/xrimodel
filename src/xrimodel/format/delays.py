@@ -42,6 +42,39 @@ def quantiles_from_hist(lo, hi, hist, k):
     return q
 
 
+class DeferredQuantiles:
+    """``delay_quantiles`` (n, K+1) computed when first needed: ``make()`` returns them.
+
+    A render makes these, so that one whose delays nothing reads (images, spectra) never
+    converts its delay histograms. The value is computed once; ``take`` and ``map`` make
+    deferred rows of it or arrays derived from it. Copies and pickles carry the value, not
+    ``make``: a deep copy is deferred too, with its own array."""
+
+    def __init__(self, make, n):
+        self._make, self.n, self._value = make, int(n), None
+
+    def __call__(self) -> np.ndarray:
+        if self._make is not None:
+            self._value = self._make()
+            self._make = None  # let go of what it was made from
+        return self._value
+
+    def map(self, fn, n):
+        """Deferred ``fn(value)``, of n rows."""
+        return DeferredQuantiles(lambda: fn(self()), n)
+
+    def take(self, idx):
+        """Deferred rows ``idx``."""
+        idx = np.asarray(idx)
+        return self.map(lambda q: q[idx], idx.size)
+
+    def __deepcopy__(self, memo):
+        return self.map(np.copy, self.n)
+
+    def __getstate__(self):
+        return {"_make": None, "n": self.n, "_value": self()}
+
+
 def draw_delays(q, rng):
     """One delay per row of quantiles ``q`` (m, K+1): a segment at random, then a uniform
     delay within it."""

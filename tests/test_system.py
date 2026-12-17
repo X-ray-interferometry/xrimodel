@@ -202,6 +202,43 @@ def test_cropped_layers_hold_the_same_light():
         assert np.array_equal(back.delay_quantiles[lit], b.delay_quantiles[lit]), a.name
 
 
+def test_delay_distributions_are_converted_when_first_read(monkeypatch):
+    """A render keeps its volumes' delay histograms; the first read of a layer's
+    delay_quantiles converts every column bin of its volume at once, and copies, pickles
+    and on_grid give the same values."""
+    import copy
+    import pickle
+
+    from xrimodel.engine import system as system_mod
+
+    calls = []
+    real = system_mod.quantiles_from_hist
+    monkeypatch.setattr(system_mod, "quantiles_from_hist",
+                        lambda *a: calls.append(1) or real(*a))
+    grid = xm.RegularGrid(nx=24, ny=24, scale=4.0 * UAS_PER_RSUN / 24)
+    sysm = System3D(
+        name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+        volumes=[Shell(name="abs", r_in=0.2, r_out=0.3, n0=3e22 / (0.1 * RSUN_CM), scatter=0.0),
+                 Shell(name="sc", r_in=0.5, r_out=1.0, n0=1e9, absorption="none")],
+        extent=1.05, delay_bins=4)
+    lay = [L for L in _render(sysm, grid).layers if L.name.startswith("s_sc")]
+    assert len(lay) > 1 and all(L.delay_quantiles_deferred for L in lay)
+    assert not calls
+    twin, back = copy.deepcopy(lay[1]), lay[1].on_grid(grid)
+    twin0 = copy.deepcopy(lay[0])
+    assert back.delay_quantiles_deferred and twin0.delay_quantiles_deferred
+    q0 = lay[0].delay_quantiles
+    assert len(calls) == len(lay)  # every bin of the volume, once
+    q1 = lay[1].delay_quantiles
+    assert len(calls) == len(lay) and not lay[1].delay_quantiles_deferred
+    assert q0.shape == (lay[0].grid.n, 5) and np.all(np.diff(q1, axis=1) >= 0)
+    np.testing.assert_array_equal(twin.delay_quantiles, q1)
+    assert twin.delay_quantiles is not q1
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(twin0)).delay_quantiles, q0)
+    idx = grid.locate(lay[1].grid)
+    np.testing.assert_array_equal(back.delay_quantiles[idx], q1)
+
+
 @pytest.mark.parametrize("profile", ["uniform", "gaussian"])
 def test_gas_torus_column_to_the_nucleus(profile):
     """Edge-on, the line of sight from the nucleus crosses the tube once along its
