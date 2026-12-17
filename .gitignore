@@ -15,3 +15,6 @@ examples/agn.png
 notebooks/*.fits
 notebooks/.ipynb_checkpoints/
 .DS_Store
+docs/figures/*.png
+docs/_build/
+docs/index.md
