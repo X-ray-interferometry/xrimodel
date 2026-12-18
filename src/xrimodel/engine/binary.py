@@ -37,11 +37,11 @@ the orbit runs counterclockwise for i < 90 deg. The compact object is at sky off
 
 The binary is a preset of :class:`~xrimodel.engine.system.System3D`: a ``RocheLobe``
 donor ("star"), a ``FlaredDisc`` ("disc"), the donor's ``BetaWind`` ("wind") and lamps
-"corona" and "disc_bb", in a frame centred on the compact object. Options: the wind can
-be focused towards the compact object (``focus_amp``, ``focus_width``, ``focus_v_factor``)
-and clumped (``clump_f_vol``, ``clump_size``, ``clump_interclump``, ``clump_seed``); with
-``absorb_illumination`` the wind's column between the corona and each reflecting or
-scattering point is added to that emission's NH.
+"corona", "disc_bb" and any ``extra_lamps``, in a frame centred on the compact object.
+Options: the wind can be focused towards the compact object (``focus_amp``,
+``focus_width``, ``focus_v_factor``) and clumped (``clump_f_vol``, ``clump_size``,
+``clump_interclump``, ``clump_seed``); with ``absorb_illumination`` the wind's column
+between the corona and each reflecting or scattering point is added to that emission's NH.
 
 Simplifications: circular orbit; the wind's ionisation is a smooth threshold in
 xi = L / (n r^2) with L the corona luminosity in the scene's energy band; the disc's
@@ -109,6 +109,9 @@ class XRBinary:
     clump_interclump: float = 0.0
     clump_seed: int = 0
     adc: dict | None = None  # accretion-disc corona {"r_out": units of a, "tau": radial tau_es}
+    # more point sources at the compact object, layers <name>_<lamp name>: dicts of Lamp
+    # options ("name", "spectrum"; "driver", "illuminates" (default False), "visible")
+    extra_lamps: tuple = ()
     absorb_illumination: bool = True
     nh_ism: float = 5.4e21
     x: float = 0.0  # uas, sky offset of the compact object
@@ -231,6 +234,8 @@ class XRBinary:
         if self.disc_spectrum is not None:
             lamps.append(Lamp(name="disc_bb", spectrum=self.disc_spectrum, velocity=corot(bh),
                               illuminates=False))
+        for lp in self.extra_lamps:
+            lamps.append(Lamp(**{"illuminates": False, "velocity": corot(bh), **lp}))
         r_in, r_out = self.disc_radii()
         volumes = []
         if self.wind:
