@@ -9,6 +9,13 @@ Spectrum specs::
     {"kind": "blackbody", "kt": 0.3, "norm": 1e-2}        # peak-bin flux density
     {"kind": "xspec", "model": "C_powerlaw", "params": [1.7], "norm": 1e-3}
     {"kind": "sum", "parts": [spec, spec, ...]}
+    {"kind": "table", "edges": [...], "values": [...], "norm": 1.0}  # photons/s/cm^2/keV
+                                                     # on its own bins, rebinned
+
+Any spec may carry ``"reflect_as"``: what only sets the shape of the reflection of its
+light (see ``reflection_templates``): a power-law or cut-off power-law spec (its pexmon), or
+``{"kind": "templates", ...}``, reflected spectra tabulated per emission-angle bin; either
+with optional per-bin albedos that replace the reflecting body's.
 
 Driver specs mirror the classes in :mod:`xrimodel.format.drivers` with a ``kind`` key.
 """
@@ -23,7 +30,7 @@ from ..format import spectra as sp
 
 def build_spectrum(spec: dict, edges) -> sp.Spectrum:
     kind = spec["kind"]
-    args = {k: v for k, v in spec.items() if k != "kind"}
+    args = {k: v for k, v in spec.items() if k not in ("kind", "reflect_as")}
     if kind == "powerlaw":
         return sp.powerlaw(edges, **args)
     if kind == "cutoffpl":
@@ -39,6 +46,8 @@ def build_spectrum(spec: dict, edges) -> sp.Spectrum:
 
         return xspec_spectrum(args["model"], args.get("params", []), edges,
                               norm=args.get("norm", 1.0))
+    if kind == "table":
+        return sp.tabulated(edges, args["edges"], args["values"], norm=args.get("norm", 1.0))
     if kind == "sum":
         return sp.add(*[build_spectrum(p, edges) for p in args["parts"]])
     raise ValueError(f"unknown spectrum kind {kind!r}")

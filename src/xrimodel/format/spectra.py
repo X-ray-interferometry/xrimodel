@@ -141,6 +141,15 @@ def blackbody(edges, kt, norm=1.0, name="bbody") -> Spectrum:
     return Spectrum(edges, norm * v / v.max(), name)
 
 
+def tabulated(edges, table_edges, values, norm=1.0, name="table") -> Spectrum:
+    """A tabulated spectrum: mean flux densities ``values`` (photons/s/cm^2/keV) on bins
+    ``table_edges``, rebinned to ``edges`` conserving photons; zero outside the table."""
+    t_edges = np.asarray(table_edges, float)
+    cum = np.concatenate([[0.0], np.cumsum(np.asarray(values, float) * np.diff(t_edges))])
+    c = np.interp(np.asarray(edges, float), t_edges, cum)
+    return Spectrum(edges, norm * np.diff(c) / np.diff(edges), name)
+
+
 def add(*spectra: Spectrum, name="sum") -> Spectrum:
     edges = spectra[0].edges
     for s in spectra[1:]:

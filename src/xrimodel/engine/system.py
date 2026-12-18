@@ -92,7 +92,7 @@ import numpy as np
 from ..format.delays import DeferredQuantiles, quantiles_from_hist
 from ..format.grid import QuadtreeGrid, RegularGrid, decode_uniq, encode_uniq
 from ..format.layers import SpecMapLayer
-from ..format.spectra import Spectrum, gaussian_line, sigma_photoabs
+from ..format.spectra import Spectrum, gaussian_line, sigma_photoabs, tabulated
 from ..units import C_CM_S, PC_CM, UAS_PER_RAD
 from .primitives import PRIMITIVES, unit_cm
 from .raytrace import (
@@ -117,7 +117,17 @@ NE_PER_H = 1.2
 def reflection_templates(edges, spec: dict, incident: Spectrum, mu_edges):
     """pexmon by emission angle for a power-law or cut-off power-law illuminator (if XSPEC
     models are installed); otherwise one approximate template: the incident spectrum times
-    a photoabsorption-limited albedo, plus Fe K-alpha."""
+    a photoabsorption-limited albedo, plus Fe K-alpha. A spec's ``reflect_as`` stands in
+    for it: a power-law or cut-off power-law spec (its pexmon), or tabulated templates,
+    ``{"kind": "templates", "mu_edges": [...], "edges": [...], "values": [[...], ...]}``,
+    one reflected spectrum per emission-angle bin (only their shapes matter). Either may
+    carry ``"albedo": [...]``, a band photon albedo at normal incidence per emission-angle
+    bin of the templates returned, which replaces the reflecting body's (``System3D``
+    applies it)."""
+    spec = spec.get("reflect_as", spec)
+    if spec.get("kind") == "templates":
+        return ([tabulated(edges, spec["edges"], v, name=f"refl_mu{k}")
+                 for k, v in enumerate(spec["values"])], np.asarray(spec["mu_edges"], float))
     if spec.get("kind") in ("powerlaw", "cutoffpl"):
         try:
             from ..adapters.xspec import pexmon_templates
@@ -883,7 +893,8 @@ class System3D:
                 add_layer(SpecMapLayer(f"{base}{kb}", scene.grid, [tmpl], maps,
                                        driver=driver, delay_quantiles=dq))
 
-        def add_surface_layer(acc, mask, name, tmpls, tedges, driver):
+        def add_surface_layer(acc, mask, name, tmpls, tedges, driver, scale=None):
+            """``scale``: a factor per template (applied by each pixel's template)."""
             w = pix(np.where(mask, acc[:, 0], 0.0) * area)
             if w.sum() <= 0:
                 return
@@ -893,7 +904,7 @@ class System3D:
             g2 = q[1] / sf
             mu = q[4] / sf
             tidx = np.clip(np.digitize(mu, tedges) - 1, 0, len(tmpls) - 1)
-            maps = {"NORM": w, "G": gm,
+            maps = {"NORM": w if scale is None else w * np.asarray(scale)[tidx], "G": gm,
                     "SIGMA": np.where(w > 0, np.sqrt(np.clip(g2 - gm**2, 0, None)) / gm, 0.0),
                     "DELAY": q[2] / sf, "NH": self.nh_ism + q[3] / sf, "TIDX": tidx,
                     "NE": q[5] / sf}
@@ -921,10 +932,16 @@ class System3D:
                 for ig, g in enumerate(groups):
                     if b.reflection and f"refl:{ig}" in res:
                         tm, te = refl[ib][ig]
+                        # an albedo per emission-angle bin given with the illuminator's
+                        # reflect_as replaces the body's (neutral reflection only)
+                        ra = g["spec"].get("reflect_as", {})
+                        scale = (np.asarray(ra["albedo"], float) / b.albedo
+                                 if b.reflection == "neutral" and b.albedo > 0
+                                 and "albedo" in ra else None)
                         add_surface_layer(res[f"refl:{ig}"], which == ib,
                                           f"{self.name}_{b.name}"
                                           + (f"_{g['name']}" if multi else ""), tm, te,
-                                          g["driver"])
+                                          g["driver"], scale)
                 if f"bemit:{ib}" in res:
                     em = b.emission
                     add_surface_layer(res[f"bemit:{ib}"], which == ib, f"{self.name}_{b.name}_emit",

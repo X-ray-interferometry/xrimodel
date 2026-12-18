@@ -69,3 +69,24 @@ def test_enable_compilation_cache(tmp_path, monkeypatch):
     finally:
         jax.config.update("jax_compilation_cache_dir", old[0])
         jax.config.update("jax_persistent_cache_min_compile_time_secs", old[1])
+
+
+def test_table_spectrum_conserves_photons():
+    from xrimodel.engine.spec import build_spectrum
+
+    src = build_spectrum({"kind": "powerlaw", "gamma": 2.0}, np.geomspace(0.1, 20.0, 301))
+    spec = {"kind": "table", "edges": src.edges.tolist(), "values": src.values.tolist(),
+            "reflect_as": {"kind": "powerlaw", "gamma": 2.0}}
+    out = build_spectrum(spec, np.linspace(0.5, 10.0, 96))
+    assert np.isclose(out.photon_flux(), src.photon_flux(0.5, 10.0), rtol=1e-12)
+
+
+def test_reflect_as_templates():
+    from xrimodel.engine.system import reflection_templates
+
+    e = np.geomspace(0.1, 20.0, 201)
+    spec = {"kind": "powerlaw", "gamma": 2.0, "reflect_as": {
+        "kind": "templates", "mu_edges": [0.0, 0.5, 1.0], "edges": e.tolist(),
+        "values": [np.ones(200).tolist(), (2 * np.ones(200)).tolist()]}}
+    tm, mu = reflection_templates(np.linspace(1.0, 10.0, 10), spec, None, None)
+    assert np.allclose(mu, [0.0, 0.5, 1.0]) and np.allclose(tm[1].values, 2.0)
