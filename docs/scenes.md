@@ -133,12 +133,26 @@ radius. `power` is 1 by default, and 2 for a `Loop`. With
 `"illuminates": True`, its light also lights the scene, as a few point sources drawn from
 its emissivity.
 
-`clumping` is `{"f_vol": 0.1, "size": 0.05, "interclump": 0.0, "seed": 0}`:
+`clumping` is `{"f_vol": 0.1, "size": 0.05, "interclump": 0.0, "seed": 0,
+"statistical": False}`:
 
 * `f_vol` is the fraction of the volume that clumps fill;
 * `size` is the size of a clump, relative to its distance from the volume's centre;
 * `interclump` is the density left between clumps, relative to the smooth density;
-* `seed` chooses where the clumps fall.
+* `seed` chooses where the clumps fall;
+* `statistical` replaces placed clumps with their average over all placements.
+
+With `"statistical": True`, the gas keeps its mean density for scattering and emission.
+Absorption takes the statistics of randomly placed clumps. A path crosses a Poisson number
+of clumps, with f_vol per mean chord (2/3 of a clump's size) on average. Light from inside
+a clump also crosses part of that clump on its way out.
+
+A statistical render costs about as much as a smooth one, and gives the mean over clump
+placements in one render. Placed clumps that are optically thick need many samples per
+ray. At the defaults, a test shell of clumps 10-30 absorption depths thick in the
+0.5-2 keV band is up to 3 times too bright. Statistical clumps there agree with resolved
+placed clumps to ~30%. Surfaces and point lamps keep the mean column through statistical
+clumps.
 
 Run `help()` on any part for all of its parameters, for example `help(BetaWind)`.
 
@@ -193,6 +207,7 @@ corona; the wind's scattered light fills the field.*
 | `mdot`, `v_inf`, `beta` | wind's mass-loss rate, terminal speed and acceleration | solar masses per year, km/s, dimensionless | 3e-6, 2100, 1.05 |
 | `focus_amp` | extra wind density towards the compact object | dimensionless | 0 |
 | `clump_f_vol` | fraction of the wind's volume in clumps; None for a smooth wind | dimensionless | None |
+| `clump_statistical` | clumps by their statistics, not placed (see `clumping` above) | | False |
 | `nh_ism` | interstellar column | cm^-2 | 5.4e21 |
 
 The disc's reflection comes from within about 1 uas of the compact object. For accurate
@@ -236,6 +251,7 @@ points:
 | `n_coarse` | evenly spaced along the whole ray | 128 |
 | `n_angular` | for each lamp, evenly spaced in the angle seen from it, so they crowd where its light is brightest | 48 |
 | `n_fine` (on each volume) | clustered towards the volume's dense part | 96 |
+| `n_march` | where there is gas, placed after the samples above have found it | None |
 
 ![A ray passing a lamp inside a shell of gas and ending on a body, with the three sets of
 samples marked along it.](figures/ray_sampling.png)
@@ -246,6 +262,18 @@ are not used.*
 
 The angular samples follow the method of
 [Kulla & Fajardo (2012)](https://doi.org/10.1111/j.1467-8659.2012.03148.x).
+
+#### `n_march`
+
+With `n_march` set, the samples above only find where each ray has gas. The renderer then
+places `n_march` samples over those stretches, in proportion to the samples that found
+gas there, and does the scattering, emission and columns on them. Each stretch is widened
+by one sample's segment on either side, so a clump is covered whole.
+
+This pays where most of a ray is empty. With placed clumps (`clump_f_vol=0.1`),
+`n_march=128` renders an `XRBinary` 21% faster, and moves no band flux by more than 2%.
+In a smooth wind it saves nothing. In a thick absorbing shell, `n_march=256` gives the
+0.5-2 keV flux of 2048 samples per ray to 1%. `n_march=64` is 6% too bright there.
 
 ### Scattered light
 

@@ -109,6 +109,7 @@ class XRBinary:
     clump_size: float = 0.05  # clump size / distance from the donor
     clump_interclump: float = 0.0
     clump_seed: int = 0
+    clump_statistical: bool = False  # clumps by their statistics, not placed (see primitives)
     adc: dict | None = None  # accretion-disc corona {"r_out": units of a, "tau": radial tau_es}
     # more point sources at the compact object, layers <name>_<lamp name>: dicts of Lamp
     # options ("name", "spectrum"; "driver", "illuminates" (default False), "visible")
@@ -126,6 +127,7 @@ class XRBinary:
     refine_tol: float = 0.05
     refine_dg: float = 1e-4
     n_steps: int = 128  # coarse samples along each ray (as System3D.n_coarse)
+    n_march: int | None = None  # samples per ray where there is gas (System3D)
     n_angular: int = 48  # equi-angular samples about each illuminator (as System3D)
     n_fine: int = 96  # wind samples on each side of the donor, clustered at its surface
     n_body: int = 96  # samples across the donor's bounding sphere when finding its surface
@@ -229,7 +231,8 @@ class XRBinary:
                               "yield": 0.5 * self.wind_line_ew * cont / corona.photon_flux()})
         clump = None if self.clump_f_vol is None else {
             "f_vol": self.clump_f_vol, "size": self.clump_size,
-            "interclump": self.clump_interclump, "seed": self.clump_seed}
+            "interclump": self.clump_interclump, "seed": self.clump_seed,
+            "statistical": self.clump_statistical}
         focus = None if not (self.focus_amp or self.focus_v_factor != 1.0) else {
             "towards": tuple(bh - bh), "amp": self.focus_amp, "width": self.focus_width,
             "v_factor": self.focus_v_factor}
@@ -271,7 +274,7 @@ class XRBinary:
                                velocity=corot(bh), albedo=self.albedo, n_samples=self.n_disc)],
             volumes=volumes,
             # without the wind the scene's own bounds set the rays' length
-            extent=self.wind_extent * a if self.wind else None, n_coarse=self.n_steps,
+            extent=self.wind_extent * a if self.wind else None, n_coarse=self.n_steps, n_march=self.n_march,
             n_angular=self.n_angular,
             nh_bins=self.wind_nh_bins,
             absorb_illumination=self.absorb_illumination, column_grid=self.column_grid,

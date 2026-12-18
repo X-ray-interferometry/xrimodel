@@ -71,6 +71,8 @@
   * column bins by mean transmission;
   * layers cropped to their light;
   * equi-angular samples about each illuminator;
+  * samples only where a ray has gas (`n_march`);
+  * statistical clumps: absorption averaged over clump placements;
   * compiled tracers reused across parameter changes;
   * GPU support.
 ## Next
@@ -84,8 +86,6 @@
    layers (ephemeris, eclipses, phase-dependent Doppler, absorption and irradiation
    delays). Needs 1.
 3. **Scattering**:
-   * clump shadows as a statistical average: the mean transmission through clumped gas
-     between an illuminator and the gas it lights;
    * an approximate multiple-scattering correction for gas whose electron-scattering depth
      exceeds ~0.3, where the renderer now only warns.
 4. **Black hole disc**: kerrz and Gradus.jl producers of `G`/`DELAY` maps, angle-dependent

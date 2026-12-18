@@ -207,6 +207,10 @@ class System3D:
     # samples along each ray evenly spaced in the angle seen from each illuminator group
     # (equi-angular: their density follows its 1/r^2)
     n_angular: int = 48
+    # samples per ray where there is gas: the samples above only find it (scout), and
+    # these are placed over the stretches with gas in proportion to the scout's samples
+    # there, so empty space costs nothing (None: use the scout's samples)
+    n_march: int | None = None
     # cm^-2, lower edges of the column bins (half a decade: a bin's columns must not span
     # much more, or its soft X-rays come out too faint or too bright)
     nh_bins: tuple = (0.0, 3e20, 1e21, 3e21, 1e22, 3e22, 1e23, 3e23)
@@ -359,12 +363,33 @@ class System3D:
             else:
                 xi = jnp.zeros_like(tot)
             nabs = jnp.zeros_like(tot)
-            for v, nh, xc in zip(vols, nhs, xi_crit):
+            # statistical clumps: their absorbing density (in clumps, as a mean), the
+            # clumps crossed per unit length, and each volume's column through one clump
+            nabs_c, rate = jnp.zeros_like(tot), jnp.zeros_like(tot)
+            own = [jnp.zeros_like(tot) for _ in vols]
+
+            def absorbing(v, nh, xc, boost):
                 if v.absorption == "neutral":
-                    nabs = nabs + nh
-                elif v.absorption == "xi":
-                    nabs = nabs + nh * xc / (xi + xc)
-            return nhs, nabs, NE_PER_H * tot, excl
+                    return nh * boost
+                if v.absorption == "xi":  # ionised less in the denser gas
+                    return nh * boost * xc / (xi / jnp.maximum(boost, 1e-30) + xc)
+                return jnp.zeros_like(nh)
+
+            for iv, (v, nh, xc) in enumerate(zip(vols, nhs, xi_crit)):
+                st = getattr(v, "clumps", None)
+                if st is None:
+                    nabs = nabs + absorbing(v, nh, xc, 1.0)
+                    continue
+                f_v = st["f_vol"]
+                if st["ic"] > 0:
+                    nabs = nabs + (1 - f_v) * absorbing(v, nh, xc, st["ic"])
+                a_c = f_v * absorbing(v, nh, xc, st["hi"])
+                if v.absorption != "none":
+                    chord = st["chord"](p)
+                    nabs_c = nabs_c + a_c
+                    rate = rate + jnp.where(nh > 0, f_v / chord, 0.0)
+                    own[iv] = a_c / f_v * chord
+            return nhs, nabs, NE_PER_H * tot, excl, nabs_c, rate, own
 
         # ---- column / shadow grids around every illuminator point
         n_th, n_ph, n_r = self.column_grid
@@ -379,7 +404,7 @@ class System3D:
 
         def column_grid(pos):
             pts = pos + dirs[:, None, :] * r_j[None, :, None]
-            _, nabs, ne, excl = gas(pts)
+            _, nabs, ne, excl, nabs_c, rate, _ = gas(pts)
             dr = jnp.diff(r_j)
 
             def wrap(a):
@@ -392,13 +417,14 @@ class System3D:
                 return wrap(c.reshape(n_th, n_ph, n_r))
 
             blk = jax.lax.cummax(excl.astype(float), axis=1).reshape(n_th, n_ph, n_r)
-            return jnp.stack([cum(nabs), cum(ne)]), wrap(blk)
+            return jnp.stack([cum(nabs), cum(ne), cum(nabs_c), cum(rate)]), wrap(blk)
 
         if groups:
             column_grid = reusable_jit(column_grid, jnp.zeros(3))
         grids = [column_grid(jnp.asarray(pp)) for g in groups for pp in g["pos"]]
         # one grid per illuminator point, channels last: (absorbing column, electron
-        # column, blocked), so a lookup interpolates all three with one set of weights
+        # column, clumped column, clumps crossed, blocked), so a lookup interpolates all
+        # with one set of weights
         ill_grids = jnp.stack([jnp.concatenate([c, b[None]]).transpose(1, 2, 3, 0)
                                for c, b in grids]) if grids else None
         g_slices, k0 = [], 0
@@ -409,8 +435,8 @@ class System3D:
         absorb_illumination = bool(self.absorb_illumination)  # (traced code must not hold self)
 
         def from_illum(p, pos, illg):
-            """(absorbing column, electron column, lit fraction) between the illuminator
-            at pos and points p."""
+            """(absorbing column, electron column, lit fraction, clumped column, clumps
+            crossed) between the illuminator at pos and points p."""
             w = p - pos
             r = jnp.linalg.norm(w, axis=-1)
             th = jnp.arccos(jnp.clip(w[..., 2] / jnp.maximum(r, 1e-30), -1, 1))
@@ -433,15 +459,17 @@ class System3D:
                         + ft * ((1 - fp) * illg[t1, p0_, ir] + fp * illg[t1, p1_, ir]))
 
             inner = plane(r0)
-            cols = (1 - fr) * inner[..., :2] + fr * plane(r1)[..., :2]
+            cols = (1 - fr) * inner[..., :4] + fr * plane(r1)[..., :4]
             col, cole = cols[..., 0], cols[..., 1]
+            colc, lam = jnp.maximum(cols[..., 2], 0.0), jnp.maximum(cols[..., 3], 0.0)
             # shadow from the node at or inside the point's radius (towards the
             # illuminator), so gas just in front of a lit surface is not darkened
-            lit = jnp.clip(1.0 - inner[..., 2], 0.0, 1.0)
+            lit = jnp.clip(1.0 - inner[..., 4], 0.0, 1.0)
             col, cole = jnp.maximum(col, 0.0), jnp.maximum(cole, 0.0)
             if not absorb_illumination:
                 col, cole = jnp.zeros_like(col), jnp.zeros_like(cole)
-            return col, cole, lit
+                colc, lam = jnp.zeros_like(colc), jnp.zeros_like(lam)
+            return col, cole, lit, colc, lam
 
         # ---- templates and per-(object, group) constants
         mu_edges = np.asarray(self.mu_edges, float)
@@ -474,11 +502,75 @@ class System3D:
             kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
             return jnp.exp(-jnp.asarray(nh_sig)[kb] * (col - nh_bins[kb]))
 
-        def binned(w, col, qs):
-            """Sum over samples of w * q for each q, per column bin: (R, nb, len(qs))."""
-            kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
-            oh = jax.nn.one_hot(kb, nb) * w[..., None]  # (R, N, nb)
-            return jnp.stack([jnp.sum(oh * q[..., None], axis=1) for q in qs], -1)
+        stat = any(getattr(v, "clumps", None) is not None and v.absorption != "none"
+                   for v in vols)
+        sig_b = jnp.asarray(nh_sig)
+
+        def col_weights(col, colc=None, lam=None, own=None, mu=None):
+            """(P, PT), (R, N, nb) each: the share of each sample's light in each column
+            bin, and that times its transmission there (as ``transmission``).
+
+            With statistical clumps the column is col, plus a Poisson number (mean lam)
+            of clumps' columns (colc / lam each), plus, for light from inside a clump (a
+            chord's column, own), its way through that clump. The Poisson count is taken
+            at two points: no clump (probability exp(-lam)), or the mean count given at
+            least one. Light leaves its own clump from a depth uniform through it; light
+            scattered there also came in, through the same face when turned back
+            (probability (1 - mu) / 2: depth z both ways, so a column uniform over two
+            chords' worth), else through the whole clump (one chord). Each part spreads
+            over the bins exactly (uniform columns have closed forms)."""
+            if not stat or colc is None:
+                kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
+                P = jax.nn.one_hot(kb, nb)
+                return P, P * transmission(col)[..., None]
+            f32 = jnp.float32  # shares and transmissions need no more; float64 is slow
+            lo_e = nh_bins.astype(f32)
+            hi_e = jnp.concatenate([nh_bins[1:], jnp.array([jnp.inf])]).astype(f32)
+            sig = sig_b.astype(f32)
+            lam = jnp.maximum(lam, 0.0)
+            p0 = jnp.exp(-lam)
+            n1 = jnp.where(lam > 0, colc / jnp.maximum(lam, 1e-30), 0.0)
+            k1 = jnp.where(lam > 1e-6, lam / jnp.maximum(-jnp.expm1(-lam), 1e-30), 1.0)
+
+            def spread(c, width):
+                """Shares and transmissions of columns uniform over [c, c + width]."""
+                c, width = c[..., None].astype(f32), width[..., None].astype(f32)
+                a = jnp.maximum(c, lo_e)
+                b = jnp.minimum(c + width, hi_e)
+                span = jnp.maximum(b - a, 0.0)
+                wide = width > 1e-6 * jnp.maximum(c, 1e18)
+                Pu = jnp.where(wide, span / jnp.maximum(width, 1e-30), 0.0)
+                Tu = jnp.where(wide, jnp.exp(-sig * (a - lo_e)) * -jnp.expm1(-sig * span)
+                               / (sig * jnp.maximum(width, 1e-30)), 0.0)
+                # a column of no width: its own bin
+                hit = (c >= lo_e) & (c < hi_e)
+                Pd = jnp.where(hit, 1.0, 0.0)
+                Td = jnp.where(hit, jnp.exp(-sig * (c - lo_e)), 0.0)
+                return jnp.where(wide, Pu, Pd), jnp.where(wide, Tu, Td)
+
+            if own is None:
+                own = jnp.zeros_like(col)
+            parts = []  # (weight, column start, width)
+            for wk, ck in ((p0, col), (1.0 - p0, col + k1 * n1)):
+                if mu is None:
+                    parts.append((wk, ck, own))
+                else:
+                    same = 0.5 * (1.0 - mu)
+                    parts += [(wk * same, ck, 2.0 * own), (wk * (1.0 - same), ck + own,
+                                                           jnp.zeros_like(own))]
+            P = T = 0.0
+            for wk, ck, wd in parts:
+                Pk, Tk = spread(ck, wd)
+                wk = wk[..., None].astype(f32)
+                P, T = P + wk * Pk, T + wk * Tk
+            return P.astype(col.dtype), T.astype(col.dtype)
+
+        def binned(w, bw, qs):
+            """Sum over samples of w * q for each q, per column bin: (R, nb, len(qs)).
+            bw from col_weights; a q of None is the transmission."""
+            P, T = bw
+            return jnp.stack([jnp.einsum("rnb,rn->rb", T if q is None else P,
+                                         w if q is None else w * q) for q in qs], -1)
 
         nd = 2 * int(self.delay_bins)  # traced at twice the stored resolution
         unit_d = jnp.linspace(0.0, 1.0, nd + 1)
@@ -494,7 +586,7 @@ class System3D:
             lo = jnp.where(ok, lo, 0.0)
             return lo, jnp.where(ok, hi, lo)
 
-        def delay_hist(ws, col, tau, lo, hi):
+        def delay_hist(ws, bw, tau, lo, hi, knots=None):
             """Weights ``ws`` per column bin and delay bin (nd equal bins over each ray's
             [lo, hi]): [(R, nb, nd)]. Along a ray the delay from one source point never
             decreases from front to back, so the running sum of the weights is the delay
@@ -502,11 +594,18 @@ class System3D:
             midpoints to its neighbours, so the CDF is pinned at those midpoints (delays
             halfway between samples) and is linear in between; it is read at the bin edges
             by binary search."""
-            kb = jnp.clip(jnp.searchsorted(nh_bins, col, side="right") - 1, 0, nb - 1)
-            oh = jax.nn.one_hot(kb, nb)  # (R, N, nb)
-            nsamp = tau.shape[1]
-            knots = jnp.concatenate([tau[:, :1], 0.5 * (tau[:, 1:] + tau[:, :-1]),
-                                     tau[:, -1:]], 1)  # (R, N + 1): segment ends
+            oh = bw[0]  # (R, N, nb)
+            if knots is not None:
+                # each sample's own segment (delays at its ends: knots (R, N, 2)), with
+                # empty gaps between them that hold no weight
+                ws = [jnp.stack([w, jnp.zeros_like(w)], -1).reshape(w.shape[0], -1)[:, :-1]
+                      for w in ws]
+                oh = jnp.repeat(oh, 2, axis=1)[:, :-1]
+                knots = jax.lax.cummax(knots.reshape(knots.shape[0], -1), axis=1)
+            else:
+                knots = jnp.concatenate([tau[:, :1], 0.5 * (tau[:, 1:] + tau[:, :-1]),
+                                         tau[:, -1:]], 1)  # (R, N + 1): segment ends
+            nsamp = knots.shape[1] - 1
             width = jnp.maximum(hi - lo, 1e-9 * (1.0 + jnp.abs(lo)))
             e = lo[:, None] + width[:, None] * unit_d  # (R, nd + 1)
             i1 = jnp.clip(jax.vmap(jnp.searchsorted)(knots, e), 1, nsamp)
@@ -533,6 +632,31 @@ class System3D:
         def dl(bl, k):
             """Doppler factor of an illuminator moving at bl (units of c) towards k."""
             return 1.0 / (jnp.sqrt(1.0 - jnp.sum(bl * bl)) * (1.0 - jnp.sum(bl * k, -1)))
+
+        n_m = int(self.n_march or 0)
+
+        def marched(s_sc, ds_sc, occ):
+            """n_m samples per ray over the scout's segments with gas (occ), each such
+            segment taking an equal share (so their density follows the scout's), at the
+            centres of equal parts of the segments: s (descending), ds, and (s at the front
+            end, s at the back end) of each sample's part."""
+            edges = jnp.concatenate([s_sc[:, :1], 0.5 * (s_sc[:, 1:] + s_sc[:, :-1]),
+                                     s_sc[:, -1:]], 1)  # (R, N + 1), descending
+            # with a segment either side: gas between a scout sample with it and one
+            # without may reach to either, so both segments are covered
+            occ = occ | jnp.pad(occ[:, 1:], ((0, 0), (0, 1))) | jnp.pad(occ[:, :-1], ((0, 0), (1, 0)))
+            cw = jnp.cumsum(occ.astype(float), 1)
+            tot = cw[:, -1]
+            u = (jnp.arange(n_m) + 0.5) / n_m * tot[:, None]  # (R, n_m)
+            i = jnp.clip(jax.vmap(lambda a, v: jnp.searchsorted(a, v, side="right"))(cw, u), 0,
+                         s_sc.shape[1] - 1)
+            f = u - (jnp.take_along_axis(cw, i, 1) - 1.0)  # in [0, 1) through segment i
+            top, bot = jnp.take_along_axis(edges, i, 1), jnp.take_along_axis(edges, i + 1, 1)
+            share = (tot / n_m)[:, None]  # of a segment, per sample
+            s_new = top - f * (top - bot)
+            ds_new = jnp.where(tot[:, None] > 0, jnp.take_along_axis(ds_sc, i, 1) * share, 0.0)
+            half = 0.5 * jnp.minimum(share, 1.0) * (top - bot)
+            return s_new, ds_new, (s_new + half, s_new - half)
 
         def trace(xs, ys, ill_grids):
             sx, sy = (xs - x0) * cm_per_uas, (ys - y0) * cm_per_uas
@@ -598,10 +722,28 @@ class System3D:
             ds = 0.5 * (jnp.concatenate([s_all[:, :1], s_all[:, :-1]], 1)
                         - jnp.concatenate([s_all[:, 1:], s_all[:, -1:]], 1))
             p = p0[:, None, :] + s_all[..., None] * n
-            nhs, nabs, ne, excl = gas(p)
+            seg = None  # each sample's segment of the ray (s at its ends), if not adjacent
+            if n_m:
+                # the scout only asks where there is gas (densities alone)
+                has_gas = sum(v.density(p) for v in vols) > 0 if vols else \
+                    jnp.zeros(s_all.shape, bool)
+                s_all, ds, seg = marched(s_all, ds, (s_all > s_front[:, None]) & has_gas)
+                p = p0[:, None, :] + s_all[..., None] * n
+            nhs, nabs, ne, excl, nabs_c, rate, own = gas(p)
             front = s_all > s_front[:, None]
+            if n_m:
+                front = (ds > 0) & (s_all > s_front[:, None])
+
+            def tau_at(pos, sv):
+                """Delay of light from pos scattered at s = sv along each ray."""
+                w = p0[:, None, :] + sv[..., None] * n - pos
+                return (jnp.linalg.norm(w, axis=-1) - jnp.sum(w * n, -1)) / C_CM_S \
+                    - jnp.dot(pos, n) / C_CM_S
             col_f = jnp.cumsum(nabs * ds, axis=1) - nabs * ds
             ne_f = jnp.cumsum(ne * ds, axis=1) - ne * ds
+            # statistical clumps in front: their column, and how many are crossed
+            colc_f = jnp.cumsum(nabs_c * ds, axis=1) - nabs_c * ds
+            lam_f = jnp.cumsum(rate * ds, axis=1) - rate * ds
             scat_nh = [nh for nh, on in zip(nhs, scattering) if on]
             out["tau_es"] = jnp.sum(jnp.where(front, NE_PER_H * SIGMA_T * sum(scat_nh) * ds, 0.0),
                                     axis=1) if scat_nh else jnp.zeros(R)
@@ -646,11 +788,11 @@ class System3D:
                             out[f"drng:scat:{iv}:{ig}"] = jnp.stack([lo, hi], -1)
 
                         def step(acc, xk, nh=nh, beta=beta, bn=bn, parts=parts, d_out=d_out,
-                                 lo=lo, hi=hi):
+                                 lo=lo, hi=hi, own_v=own[iv]):
                             pos, bl, nphk, illg = xk
                             w = p - pos
                             dk = jnp.linalg.norm(w, axis=-1)
-                            col_in, ne_in, lit = from_illum(p, pos, illg)
+                            col_in, ne_in, lit, colc_in, lam_in = from_illum(p, pos, illg)
                             fl = nphk / (4 * np.pi * jnp.maximum(dk, 1.0) ** 2) * lit
                             k_in = w / jnp.maximum(dk, 1.0)[..., None]
                             d_in = dl(bl, k_in)
@@ -665,14 +807,17 @@ class System3D:
                             phase = 0.75 * (1.0 + mu_s * mu_s)
                             tau = (dk - jnp.sum(w * n, -1)) / C_CM_S - jnp.dot(pos, n) / C_CM_S
                             col = col_f + col_in
-                            qs = (jnp.ones_like(gw), gw, gw**2, tau, transmission(col),
-                                  ne_f + ne_in)
+                            bw = col_weights(col, colc_f + colc_in, lam_f + lam_in, own_v, mu_s)
+                            qs = (jnp.ones_like(gw), gw, gw**2, tau, None, ne_f + ne_in)
                             ws = [ww * boost * (phase if thomson else 1.0)
                                   for boost, thomson in parts]
-                            sums = tuple(a + binned(w, col, qs) for a, w in zip(acc[0], ws))
+                            sums = tuple(a + binned(w, bw, qs) for a, w in zip(acc[0], ws))
                             if not nd:
                                 return (sums, ()), None
-                            hs = delay_hist(ws, col, tau, lo, hi)
+                            kn = None
+                            if seg is not None:
+                                kn = jnp.stack([tau_at(pos, sg) for sg in seg], -1)
+                            hs = delay_hist(ws, bw, tau, lo, hi, kn)
                             return (sums, tuple(a + h for a, h in zip(acc[1], hs))), None
 
                         init = (tuple(jnp.zeros((R, nb, 6)) for _ in parts),
@@ -688,15 +833,18 @@ class System3D:
                     jc, jk = jnp.where(excl, 0.0, jc), jnp.where(excl, 0.0, jk)
                     gv = doppler(v.velocity(p), n)
                     ww = jnp.where(front, (jc * gv**2 + jk * gv**3) * ds, 0.0)
-                    out[f"vemit:{iv}"] = binned(ww, col_f, (jnp.ones_like(gv), gv, gv**2, tau_o,
-                                                            transmission(col_f), ne_f))
+                    bw_e = col_weights(col_f, colc_f, lam_f, own[iv])
+                    out[f"vemit:{iv}"] = binned(ww, bw_e, (jnp.ones_like(gv), gv, gv**2, tau_o,
+                                                           None, ne_f))
                     if nd:
                         half = 0.5 * ds / C_CM_S
                         inf = jnp.full(R, jnp.inf)
                         lo, hi = finite_range(*delay_range(tau_o, half, ww > 0, inf, -inf))
                         out[f"drng:vemit:{iv}"] = jnp.stack([lo, hi], -1)
+                        kn = None if seg is None else jnp.stack(
+                            [-(p0 @ n)[:, None] / C_CM_S - sg / C_CM_S for sg in seg], -1)
                         out[f"dly:vemit:{iv}"] = \
-                            delay_hist([ww], col_f, tau_o, lo, hi)[0].astype(jnp.float32)
+                            delay_hist([ww], bw_e, tau_o, lo, hi, kn)[0].astype(jnp.float32)
 
             # -- surfaces: reflection of each illuminator group, own emission
             if bodies:
@@ -714,6 +862,7 @@ class System3D:
                 gam_s = 1.0 / jnp.sqrt(1.0 - jnp.sum(b_s * b_s, -1))
                 bn_s = 1 - jnp.sum(b_s * n, -1)
                 col_s = jnp.sum(jnp.where(front, nabs * ds, 0.0), axis=1)
+                colc_s = jnp.sum(jnp.where(front, nabs_c * ds, 0.0), axis=1)
                 ne_s = jnp.sum(jnp.where(front, ne * ds, 0.0), axis=1)
                 vis = any_hit & (mu_e > 0)
                 mu_c = jnp.clip(mu_e, 1e-6, 1.0)
@@ -733,13 +882,15 @@ class System3D:
                         bk = 1 - jnp.sum(b_s * k_in, -1)
                         gr = d_in * bk / bn_s
                         lit = ~segment_blocked(inside_fns, p_off, jnp.broadcast_to(pos, ph.shape))
-                        col_in, ne_in, _ = from_illum(ph, pos, illg)
+                        col_in, ne_in, _, colc_in, _ = from_illum(ph, pos, illg)
                         ok = vis & lit & (mu_i > 0)
                         i_r = jnp.where(ok, alb * REFLECTION_C * nphk / (4 * np.pi * dist**2)
                                         * mu_i / (mu_i + mu_c), 0.0)
                         w = jnp.nan_to_num(i_r) * d_in**3 * gam_s * bk * g_s**3
                         tau = (dist + jnp.sum(to_c * n, -1)) / C_CM_S - jnp.dot(pos, n) / C_CM_S
-                        col = col_s + col_in
+                        # surfaces keep a mean column (one per pixel), so clumps count
+                        # with theirs, as placed clumps do (their spread is lost)
+                        col = col_s + col_in + colc_s + colc_in
                         return acc + jnp.stack([w, w * gr, w * gr**2, w * tau, w * col,
                                                 w * mu_c, w * (ne_s + ne_in)], -1), None
 
@@ -752,7 +903,8 @@ class System3D:
                         i_e = jnp.where(vis & (which == ib), b.emission["intensity"](ph), 0.0)
                         w = i_e * g_s**3
                         out[f"bemit:{ib}"] = jnp.stack([w, w * g_s, w * g_s**2, w * tau_s0,
-                                                        w * col_s, w * mu_c, w * ne_s], -1)
+                                                        w * (col_s + colc_s), w * mu_c,
+                                                        w * ne_s], -1)
                 out["which"] = jnp.where(any_hit, which, -1)
             return out
 
@@ -954,7 +1106,8 @@ class System3D:
         for lp in lamps:
             s_los = np.linspace(0.0, 2 * S, 20001)
             los = jnp.asarray(lp.pos[None, :] + s_los[:, None] * n_np)
-            _, nabs_los, ne_los, excl = gas(los)
+            _, nabs_los, ne_los, excl, nabs_c_los, _, _ = gas(los)
+            nabs_los = nabs_los + nabs_c_los  # a point's one sightline: the mean column
             blocked = bool(np.asarray(excl[1:]).any())
             col = float(np.trapezoid(np.asarray(nabs_los), s_los))
             col_e = float(np.trapezoid(np.asarray(ne_los), s_los))

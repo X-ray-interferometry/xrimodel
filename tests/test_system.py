@@ -545,3 +545,37 @@ def test_adaptive_supersampling_flux():
     assert abs(one.mean_photon_flux() / expect - 1) > 0.01
     assert ada.mean_photon_flux() == pytest.approx(expect, rel=1e-3)
     assert 1 + refined.mean() * (36 - 1) < 4  # rays per pixel, against 36
+
+
+def _shell_flux(grid_n=16, band=(0.5, 2.0), **kw):
+    """Photon flux in a band (after absorption) scattered by a thick, absorbing shell
+    round a lamp, rendered with the System3D options kw, and with the shell's options
+    under "shell"."""
+    sh = dict(name="gas", r_in=0.3, r_out=1.0, n0=1e12, absorption="neutral")
+    sh.update(kw.pop("shell", {}))
+    system = System3D(name="s", length_unit="Rsun", lamps=[Lamp(name="lamp", spectrum=LAMP)],
+                      volumes=[Shell(**sh)], extent=2.0, delay_bins=0, **kw)
+    grid = xm.RegularGrid(nx=grid_n, ny=grid_n, scale=2.2 * UAS_PER_RSUN / grid_n)
+    return sum(xm.specmap_projection(L, edges=np.linspace(*band, 21))[1].sum()
+               for L in _render(system, grid).layers if L.name.startswith("s_gas"))
+
+
+def test_marching_only_where_there_is_gas():
+    """A thick shell in a long ray: samples placed where the scout finds gas give the
+    soft flux of many more samples everywhere."""
+    fine = _shell_flux(n_coarse=2048, n_angular=192, shell={"n_fine": 384})
+    assert _shell_flux(n_march=256) == pytest.approx(fine, rel=0.02)
+
+
+def test_statistical_clumps():
+    """Statistical clumps far thinner than a column bin absorb as the smooth gas does.
+    Thick ones (here 10 to 30 absorption depths each in the soft band) give about the
+    mean of placed clumps resolved by many samples."""
+    assert _shell_flux(shell={"clumping": {"f_vol": 0.5, "size": 1e-4, "statistical": True}}) \
+        == pytest.approx(_shell_flux(), rel=0.01)
+    cl = {"f_vol": 0.1, "size": 0.1}
+    placed = np.mean([_shell_flux(n_coarse=1024, chunk=1024,
+                                  shell={"clumping": dict(cl, seed=s), "n_fine": 768})
+                      for s in range(3)])
+    stat = _shell_flux(shell={"clumping": dict(cl, statistical=True)})
+    assert stat == pytest.approx(placed, rel=0.4)

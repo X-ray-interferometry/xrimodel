@@ -33,7 +33,11 @@ Clumping dicts: ``{"f_vol": 0.1, "size": 0.05, "interclump": 0.0, "seed": 0}``: 
 gas sits in cells of size ``size * r`` (r from the volume's centre) on a log-polar
 lattice; a fraction ``f_vol`` of cells (chosen by a seeded hash) are clumps holding
 the mass of the rest; ``interclump`` is the density left between clumps (relative to
-the smooth density). The mean density is conserved.
+the smooth density). The mean density is conserved. With ``"statistical": True`` the
+clumps are not placed: the gas keeps its smooth (mean) density for scattering and
+emission, and absorption takes the statistics of clumps placed at random, so the number
+of clumps a path crosses is Poisson with mean f_vol / (mean chord, 2/3 of a cell) per
+unit length. That is the mean over clump placements, at the cost of a smooth volume.
 
 ``CustomBody`` and ``CustomVolume`` take your own JAX functions of position (cm, system
 frame); they render but cannot be written to the ModelSpec.
@@ -140,19 +144,39 @@ def clump_factor(clumping, centre, r_min):
     return fac
 
 
+def clump_stats(clumping, centre, r_min):
+    """Statistical clumps (see the module docstring), or None: a dict of f_vol, the
+    density factors in and between clumps (hi, ic), and chord(p), the mean chord of the
+    clump cell at p."""
+    if not clumping or not clumping.get("statistical"):
+        return None
+    f_v = float(clumping.get("f_vol", 0.1))
+    s = float(clumping.get("size", 0.05))
+    ic = float(clumping.get("interclump", 0.0))
+    c = jnp.asarray(centre)
+
+    def chord(p):
+        return 2.0 / 3.0 * s * jnp.maximum(jnp.linalg.norm(p - c, axis=-1), r_min)
+
+    return dict(f_vol=f_v, hi=(1.0 - ic * (1.0 - f_v)) / f_v, ic=ic, chord=chord)
+
+
 def _with_clumps(density, fac):
     return density if fac is None else (lambda p: density(p) * fac(p))
 
 
-def _volume_emission(em, n_ref, density, power=1.0):
-    """{"j": j(p) -> (continuous, moving-blob) emissivities, ...} from an emission dict."""
+def _volume_emission(em, n_ref, density, power=1.0, stats=None):
+    """{"j": j(p) -> (continuous, moving-blob) emissivities, ...} from an emission dict.
+    With statistical clumps, the mean of n^power over clumps and gaps."""
     if not em:
         return None
     j0, pw = float(em["j0"]), float(em.get("power", power))
+    boost = 1.0 if stats is None else (stats["f_vol"] * stats["hi"] ** pw
+                                       + (1.0 - stats["f_vol"]) * stats["ic"] ** pw)
 
     def j(p):
         nh = density(p)
-        return j0 * (nh / n_ref) ** pw, jnp.zeros_like(nh)
+        return boost * j0 * (nh / n_ref) ** pw, jnp.zeros_like(nh)
 
     return dict(j=j, spectrum=em["spectrum"], driver=em.get("driver"),
                 illuminates=bool(em.get("illuminates", False)),
@@ -238,11 +262,14 @@ class _Volume:
     emission_power: ClassVar[float] = 1.0
 
     def _built(self, density, velocity, n_ref, bound, refine, clump_centre, r_clump):
-        dens = _with_clumps(density, clump_factor(self.clumping, clump_centre, r_clump))
+        stats = clump_stats(self.clumping, clump_centre, r_clump)
+        dens = density if stats else _with_clumps(
+            density, clump_factor(self.clumping, clump_centre, r_clump))
         return SimpleNamespace(
             name=self.name, density=dens, velocity=velocity, absorption=self.absorption,
             log_xi_crit=self.log_xi_crit, scatter=self.scatter, lines=list(self.lines),
-            emission=_volume_emission(self.emission, n_ref, dens, self.emission_power),
+            emission=_volume_emission(self.emission, n_ref, dens, self.emission_power, stats),
+            clumps=stats,
             bound=bound,
             refine=refine, n_fine=self.n_fine, sampling=self.sampling)
 
