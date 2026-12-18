@@ -588,6 +588,63 @@ class Shell(_Volume):
 
 
 @dataclass(kw_only=True)
+class RocheSkin(_Volume):
+    """A layer of gas of uniform density ``n0`` (n_H) and thickness ``height`` over a
+    Roche-lobe star (``centre``, ``companion``, ``q``, ``r_eq``, ``cm`` as for
+    :class:`RocheLobe`): an irradiated star's hot, ionised skin. The height above the
+    surface is (phi - phi_surface) / |grad phi|. Rigidly corotating at ``omega`` (rad/s)
+    about z through ``cm``; ``refine_body`` names the star's body so ray samples cluster
+    at its surface."""
+
+    centre: tuple = (0.0, 0.0, 0.0)
+    companion: tuple = (1.0, 0.0, 0.0)
+    q: float = 1.0
+    r_eq: float = 0.3
+    cm: tuple | None = None
+    n0: float = 1e10
+    height: float = 0.01
+    omega: float = 0.0
+    refine_body: str | None = None
+    absorption: str = "none"
+
+    kind: ClassVar[str] = "roche_skin"
+
+    def build(self, L, mass_msun):
+        lobe = RocheLobe(name=self.name, centre=self.centre, companion=self.companion,
+                         q=self.q, r_eq=self.r_eq, cm=self.cm)
+        phi, level, t_l1, axis, d, a, cm = lobe.potential(L)
+        comp = np.asarray(self.companion, float) * float(L)
+        b = (comp - cm) / a
+        qf, h = float(self.q), float(self.height) * float(L) / a  # h in units of a
+        cm_j, a_j, d_j, b_j, ax_j = (jnp.asarray(x) for x in (cm, a, d, b, axis))
+        level_j, t_j = jnp.asarray(float(level)), jnp.asarray(float(t_l1))
+        n0 = float(self.n0)
+
+        def density(p):
+            u = (p - cm_j) / a_j
+            w1, w2 = u - d_j, u - b_j
+            r1 = jnp.linalg.norm(w1, axis=-1, keepdims=True)
+            r2 = jnp.linalg.norm(w2, axis=-1, keepdims=True)
+            rot = jnp.concatenate([u[..., :2], jnp.zeros_like(u[..., 2:])], -1)
+            grad = w1 / r1**3 + qf * w2 / r2**3 - (1 + qf) * rot
+            height = (phi(u) - level_j) / jnp.maximum(jnp.linalg.norm(grad, axis=-1), 1e-12)
+            near = (jnp.sum(w1 * ax_j, -1) < t_j + h) & (jnp.sum(w1 * w1, -1) < (t_j + h) ** 2)
+            return jnp.where(near & (height >= 0) & (height <= h), n0, 0.0)
+
+        om = jnp.asarray([0.0, 0.0, float(self.omega)])
+        v0 = jnp.asarray(np.asarray(self.velocity, float) * KM)
+
+        def velocity(p):
+            return v0 + jnp.cross(jnp.broadcast_to(om, p.shape), p - cm_j)
+
+        c = jnp.asarray(cm + d * a)
+        r = float(t_l1 * a + float(self.height) * float(L))
+        return self._built(density, velocity, n0, bound=dict(centre=c, radius=r),
+                           refine=dict(centre=c, radius=r, body=self.refine_body),
+                           clump_centre=c, r_clump=r)
+
+
+@dataclass(kw_only=True)
 class GasTorus(_Volume):
     """A torus of gas (an AGN's obscuring torus as an absorber rather than an opaque
     body): major radius ``r_major``, tube radius ``r_minor`` about ``axis``, n_H = n0
@@ -873,4 +930,4 @@ class CustomVolume(_Volume):
 
 
 PRIMITIVES = {cls.kind: cls for cls in (Lamp, Sphere, RocheLobe, FlaredDisc, Torus, BetaWind,
-                                        Shell, GasTorus, BiCone, Jet, Loop, CustomBody, CustomVolume)}
+                                        Shell, RocheSkin, GasTorus, BiCone, Jet, Loop, CustomBody, CustomVolume)}

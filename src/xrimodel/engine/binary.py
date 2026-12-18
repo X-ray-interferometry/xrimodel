@@ -38,7 +38,8 @@ the orbit runs counterclockwise for i < 90 deg. The compact object is at sky off
 The binary is a preset of :class:`~xrimodel.engine.system.System3D`: a ``RocheLobe``
 donor ("star"), a ``FlaredDisc`` ("disc"), the donor's ``BetaWind`` ("wind") and lamps
 "corona", "disc_bb" and any ``extra_lamps``, in a frame centred on the compact object.
-Options: the wind can be focused towards the compact object (``focus_amp``,
+``donor_skin`` adds the donor's hot, ionised, electron-scattering skin (Basko & Sunyaev
+1973). Options: the wind can be focused towards the compact object (``focus_amp``,
 ``focus_width``, ``focus_v_factor``) and clumped (``clump_f_vol``, ``clump_size``,
 ``clump_interclump``, ``clump_seed``); with ``absorb_illumination`` the wind's column
 between the corona and each reflecting or scattering point is added to that emission's NH.
@@ -59,7 +60,7 @@ import numpy as np
 
 from ..format.spectra import Spectrum
 from ..units import C_CM_S, G_CGS, MSUN_G, PC_CM
-from .primitives import BetaWind, FlaredDisc, Lamp, RocheLobe, Shell
+from .primitives import BetaWind, FlaredDisc, Lamp, RocheLobe, RocheSkin, Shell
 from .spec import build_spectrum
 from .system import NE_PER_H, SIGMA_T, System3D
 from .system import reflection_templates as _refl
@@ -112,6 +113,9 @@ class XRBinary:
     # more point sources at the compact object, layers <name>_<lamp name>: dicts of Lamp
     # options ("name", "spectrum"; "driver", "illuminates" (default False), "visible")
     extra_lamps: tuple = ()
+    # the donor's hot, ionised skin (layer <name>_skin0): {"tau": Thomson depth across it,
+    # "height": its thickness / r_donor}; fully ionised, it only electron-scatters
+    donor_skin: dict | None = None
     absorb_illumination: bool = True
     nh_ism: float = 5.4e21
     x: float = 0.0  # uas, sky offset of the compact object
@@ -245,6 +249,13 @@ class XRBinary:
                          v_base=self.v_wind_base, extent=self.wind_extent * a,
                          velocity=corot(donor), log_xi_crit=self.log_xi_crit, lines=lines,
                          focus=focus, clumping=clump, refine_body="star", n_fine=self.n_fine))
+        if self.donor_skin is not None:
+            h = float(self.donor_skin.get("height", 0.1)) * self.r_donor * RSUN_CM
+            dn = self._donor(f, bh)
+            volumes.append(RocheSkin(
+                name="skin", centre=dn.centre, companion=dn.companion, q=dn.q, r_eq=dn.r_eq,
+                cm=dn.cm, n0=float(self.donor_skin["tau"]) / (NE_PER_H * SIGMA_T * h), height=h,
+                omega=om, refine_body="star", n_fine=self.n_fine))
         if self.adc is not None:
             r_adc = self.adc["r_out"] * a
             # uniform sphere: radial Thomson depth tau = n_e sigma_T r_out, n_e = 1.2 n_H
